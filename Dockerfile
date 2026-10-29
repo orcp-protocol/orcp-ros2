@@ -11,8 +11,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ros-jazzy-teleop-twist-keyboard \
         ros-jazzy-foxglove-bridge \
         ros-jazzy-robot-state-publisher \
+        ros-jazzy-joy \
+        ros-jazzy-teleop-twist-joy \
+        ros-jazzy-rmw-cyclonedds-cpp \
         python3-pip \
     && rm -rf /var/lib/apt/lists/*
+
+# Cyclone DDS rather than Jazzy's default Fast DDS. The reason is memory: this
+# image has to come up inside 512 MB on a Pi Zero 2 W, and Cyclone's resident
+# set is the smaller of the two.
+#
+# ⚠️ Both ends of a DDS conversation must agree, so a machine running the
+# default Fast DDS will not see this container's topics. That is survivable
+# here ONLY because the dashboard reaches us through foxglove_bridge, which is
+# plain TCP and not DDS at all. If you ever expect to see topics directly from
+# another machine, set RMW_IMPLEMENTATION the same on both.
+ENV RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 
 # Ubuntu 24.04 marks its system Python as "externally managed" (PEP 668);
 # inside a throwaway container it is safe to install into it directly.

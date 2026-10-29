@@ -2,6 +2,62 @@
 
 ---
 
+## Unreleased
+
+### Added — `robot_bringup.launch.py`
+
+⚠️ **Until now there was no launch file for real hardware.** `sim_bringup` and
+`viz` both start `orcp-sim`, so every guide that said *"launch the robot"* was
+describing a file that did not exist; the README's workaround was to
+`ros2 run` the driver bare, which loses the watchdog and the optional nodes.
+
+```bash
+ros2 launch orcp_ros2 robot_bringup.launch.py
+ros2 launch orcp_ros2 robot_bringup.launch.py state_publisher:=true foxglove:=true
+```
+
+Two defaults differ deliberately from the simulator path:
+
+- **`port` defaults to `/dev/mc1`, not `/dev/ttyACM0`.** ACM numbering is
+  assignment order, so it moves the moment a second CDC device is present — a
+  Fusion Core, or a second controller. The symlink comes from the udev rule in
+  the setup guides.
+- ⚠️ **`cmd_timeout` defaults to `0.5`, where the node itself defaults to
+  `0.0`.** The node's default suits the simulator; a robot on the floor is the
+  case the watchdog exists for. 📋 **With a gamepad this is free**, because
+  `teleop_twist_joy` publishes continuously. **With keyboard teleop it makes
+  driving "keep pressing to keep moving"** — pass `cmd_timeout:=0.0` to disable
+  it, knowing that is what you are disabling.
+
+⭐ **`state_publisher` and `foxglove` default to `false`** so the file comes up
+inside 512 MB on a Pi Zero 2 W. Turn them on where there is room.
+
+📋 **No `TimerAction`.** The sim launch files wait 2.5 s for a PTY to appear;
+there is nothing to wait for here, and a delay would only hide a missing udev
+rule behind a slower failure.
+
+### Added — gamepad packages and Cyclone DDS in the `Dockerfile`
+
+`ros-jazzy-joy` and `ros-jazzy-teleop-twist-joy` were documented as
+requirements but never installed, so the gamepad path needed an `apt-get`
+inside a running container.
+
+`ros-jazzy-rmw-cyclonedds-cpp` is now installed and
+**`RMW_IMPLEMENTATION=rmw_cyclonedds_cpp` is set in the image.** The reason is
+memory — Cyclone's resident set is smaller than Jazzy's default Fast DDS, which
+matters at 512 MB. ⚠️ **Both ends of a DDS conversation must agree**, so a
+machine on the default Fast DDS will not see this container's topics; that is
+survivable only because the dashboard arrives over `foxglove_bridge`, which is
+plain TCP and not DDS.
+
+### ⚠️ Not yet proven on hardware
+
+`robot_bringup.launch.py` is syntax-checked and its imports are the standard
+ones, but **it has not been run** — see the measurement plan in
+`MC1/docs/GS_ROS2_PI_ZERO_SETUP_DRAFT.md` §13.
+
+---
+
 ## 0.2.1 — 2026-10-14
 
 Packaging only — no code change to the node.
