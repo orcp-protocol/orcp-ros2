@@ -6,7 +6,7 @@ This is the counterpart to sim_bringup.launch.py: same driver, but pointed at a
 physical controller and with the ROS-layer watchdog ON by default.
 
 Starts:
-  - orcp_driver             connected to `port` (default /dev/mc1)
+  - orcp_driver             connected to `port` (default /dev/ttyACM0)
   - robot_state_publisher   only if state_publisher:=true
   - foxglove_bridge         only if foxglove:=true
 
@@ -14,7 +14,7 @@ Then drive it from another terminal:
     ros2 run teleop_twist_keyboard teleop_twist_keyboard
 
 Arguments:
-    port              controller device              (default /dev/mc1)
+    port              controller device              (default /dev/ttyACM0)
     preset            SLOW | NORMAL                   (default SLOW)
     cmd_timeout       ROS-layer dead-man, seconds     (default 0.5, 0 disables)
     publish_rate      odometry publish rate, Hz       (default 20.0)
@@ -25,15 +25,19 @@ Arguments:
     foxglove          start the websocket bridge      (default false)
     foxglove_port     bridge port                     (default 8765)
 
-Both optional nodes default to FALSE because this launch file has to come up
-inside 512 MB on a Pi Zero 2 W. Turn them on where there is room:
+Both optional nodes default to FALSE so that the base case fits a small SBC —
+a 512 MB board such as a Pi Zero 2 W cannot host the bridge and a gamepad at
+once. Turn them on where there is room:
 
     ros2 launch orcp_ros2 robot_bringup.launch.py \\
         state_publisher:=true foxglove:=true
 
-`port` defaults to the /dev/mc1 symlink created by the udev rule in the setup
-guides, NOT to /dev/ttyACM0 — ACM numbering is assignment order, so it moves
-when a second CDC device (a Fusion Core, a second controller) is present.
+⚠️ /dev/ttyACM0 is a convenience default, not a reliable one. ACM numbering is
+assignment order, so it moves as soon as a second CDC device is present. On any
+system with more than one, write a udev rule keyed on the controller's USB
+VID/PID and pass the resulting symlink:
+
+    ros2 launch orcp_ros2 robot_bringup.launch.py port:=/dev/my-controller
 
 ⚠️ cmd_timeout is 0.5 s here and 0.0 in the driver itself. The driver's default
 suits the simulator; a robot on the floor is the case the watchdog exists for.
@@ -67,7 +71,7 @@ def generate_launch_description():
     foxglove_port = LaunchConfiguration("foxglove_port")
 
     args = [
-        DeclareLaunchArgument("port", default_value="/dev/mc1"),
+        DeclareLaunchArgument("port", default_value="/dev/ttyACM0"),
         DeclareLaunchArgument("preset", default_value="SLOW"),
         DeclareLaunchArgument("cmd_timeout", default_value="0.5"),
         DeclareLaunchArgument("publish_rate", default_value="20.0"),

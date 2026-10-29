@@ -18,10 +18,10 @@ ros2 launch orcp_ros2 robot_bringup.launch.py state_publisher:=true foxglove:=tr
 
 Two defaults differ deliberately from the simulator path:
 
-- **`port` defaults to `/dev/mc1`, not `/dev/ttyACM0`.** ACM numbering is
-  assignment order, so it moves the moment a second CDC device is present — a
-  Fusion Core, or a second controller. The symlink comes from the udev rule in
-  the setup guides.
+- **`port` defaults to `/dev/ttyACM0`.** ⚠️ A convenience, not a reliable
+  default: ACM numbering is assignment order, so it moves as soon as a second
+  CDC device is present. ➡️ On any system with more than one, write a udev rule
+  keyed on the controller's VID/PID and pass `port:=/dev/<your-symlink>`.
 - ⚠️ **`cmd_timeout` defaults to `0.5`, where the node itself defaults to
   `0.0`.** The node's default suits the simulator; a robot on the floor is the
   case the watchdog exists for. 📋 **With a gamepad this is free**, because
@@ -29,8 +29,9 @@ Two defaults differ deliberately from the simulator path:
   driving "keep pressing to keep moving"** — pass `cmd_timeout:=0.0` to disable
   it, knowing that is what you are disabling.
 
-⭐ **`state_publisher` and `foxglove` default to `false`** so the file comes up
-inside 512 MB on a Pi Zero 2 W. Turn them on where there is room.
+⭐ **`state_publisher` and `foxglove` default to `false`** so the base case fits
+a small SBC; a 512 MB board cannot host the bridge and a gamepad at once. Turn
+them on where there is room.
 
 📋 **No `TimerAction`.** The sim launch files wait 2.5 s for a PTY to appear;
 there is nothing to wait for here, and a delay would only hide a missing udev
@@ -53,8 +54,7 @@ plain TCP and not DDS.
 ### ⚠️ Not yet proven on hardware
 
 `robot_bringup.launch.py` is syntax-checked and its imports are the standard
-ones, but **it has not been run** — see the measurement plan in
-`MC1/docs/GS_ROS2_PI_ZERO_SETUP_DRAFT.md` §13.
+ones, but **it has not been run.**
 
 ---
 
