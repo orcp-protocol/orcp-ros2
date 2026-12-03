@@ -4,6 +4,25 @@
 
 ## Unreleased
 
+### Fixed — first connect after a host restart, and shutdown
+
+- ⚠️ **The driver now leaves the controller quiet on shutdown.** It used to
+  send only `STOP` before closing the port, so the controller kept streaming
+  telemetry to nobody and, with no heartbeat, faulted. `destroy_node()` now
+  sends `STOP`, `STREAM OFF` and `ENABLE OFF`, each attempted even if an
+  earlier one fails.
+- **The first `PING` is retried** (up to 3 attempts, 0.2 s apart) if the
+  controller rejects it. After a session that ended uncleanly (crash, killed
+  process, power loss) and a host restart, Linux opens the USB serial port with
+  echo on; the still-streaming controller's telemetry is echoed back into its
+  own line buffer, our `PING` is appended to it, and the controller answers
+  `ERR BAD_CMD`. Symptom: the first launch after every restart died with
+  `CommandError: BAD_CMD: parse error`, the second always worked. Proven on a
+  Pi Zero 2 W with Motion Core MC1: one warning, then a normal connect.
+- **No traceback on Ctrl-C.** `main()` called `rclpy.shutdown()` after
+  `ros2 launch` had already shut the context down, which raised `RCLError`.
+  It now calls `rclpy.try_shutdown()`.
+
 ### Added — `robot_bringup.launch.py`
 
 ⚠️ **Until now there was no launch file for real hardware.** `sim_bringup` and

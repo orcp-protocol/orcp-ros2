@@ -47,6 +47,7 @@ Runtime configuration (GET/SET/SAVE/LOAD/DEFAULTS) is intentionally not exposed.
 """
 import math
 import threading
+import time
 
 import rclpy
 from rclpy.node import Node
@@ -85,7 +86,7 @@ class OrcpDriver(Node):
         # --- Connect & configure from the controller ---
         self.get_logger().info(f"Connecting to ORCP controller at {port} ...")
         self.robot = ORCP(port)
-        self.robot.ping()
+        self._first_ping()
         self._apply_preset(self.preset)
         info = self.robot.info()
         self.hw = info.hw
@@ -392,9 +393,43 @@ class OrcpDriver(Node):
         arr.status = [s]
         self.diag_pub.publish(arr)
 
+    def _first_ping(self, attempts: int = 3) -> None:
+        """PING the controller, retrying if the first reply is a parse error.
+
+        ⚠️ The controller's line buffer can hold junk when we connect: bytes
+        that arrived with no newline after them. Our PING is then appended to
+        that junk, the controller parses the whole line and answers
+        ERR BAD_CMD "parse error", and the next PING (into a now-empty buffer)
+        succeeds. Seen on a Pi Zero 2 W with MC1: after the Pi restarts, Linux
+        opens the USB serial port with echo ON, so a controller that is still
+        streaming from a previous session has its own telemetry echoed back to
+        it until pyserial switches the port to raw. A second launch never hit
+        it, because the port keeps its raw settings until the next restart.
+        """
+        for attempt in range(1, attempts + 1):
+            try:
+                self.robot.ping()
+                return
+            except CommandError as e:
+                if attempt == attempts:
+                    raise
+                self.get_logger().warning(
+                    f"First PING rejected ({e}): stale data on the link, retrying"
+                )
+                time.sleep(0.2)
+
     def destroy_node(self):
+        # Leave the controller quiet and safe: stopped, not streaming, motors
+        # off. Without STREAM OFF it keeps sending telemetry to a closed port
+        # (and, with no heartbeat, faults) — which is where the junk handled
+        # in _first_ping comes from on the next connect. Each step is
+        # independent, so one failing does not skip the rest.
+        for step in (self.robot.stop, self.robot.stream_off, self.robot.disable):
+            try:
+                step()
+            except Exception:
+                pass
         try:
-            self.robot.stop()
             self.robot.close()
         except Exception:
             pass
@@ -410,7 +445,9 @@ def main(args=None):
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        # Ctrl-C under `ros2 launch` has usually shut the context down already,
+        # and a second rclpy.shutdown() raises RCLError.
+        rclpy.try_shutdown()
 
 
 if __name__ == "__main__":
