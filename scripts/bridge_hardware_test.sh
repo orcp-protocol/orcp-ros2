@@ -13,6 +13,7 @@
 # that connects and then drives is the wrong shape for hardware bring-up: by the
 # time you find out the geometry is wrong, the robot has already moved.
 #
+#     scan    no motion.  Find the bridge after its DHCP lease has moved.
 #     link    no motion.  Is the bridge there, is it the robot you think it is,
 #                         does its geometry match our config, how fast is it?
 #     stack   no motion.  Does the stack come up and claim the right interfaces?
@@ -42,16 +43,27 @@ Usage:
     bridge_hardware_test.sh <stage> [options]
 
 Stages:
-    link | stack | spin | floor | stall
+    scan | link | stack | spin | floor | stall
 
 Options:
     --port URL       Controller URL. Default socket://192.168.4.1:3333
                      (or $ORCP_PORT). A device path works too.
+
+                     The default suits a bridge in AP MODE, running its own
+                     network. A bridge in STATION MODE has joined an existing
+                     network and holds a DHCP lease instead, so set it once
+                     per shell rather than passing it every time:
+                         export ORCP_PORT=socket://192.168.1.15:3333
+                     A lease can move when the bridge reboots; `scan` finds
+                     it again, and a DHCP reservation on the router stops it
+                     moving in the first place.
     --preset NAME    ORCP preset. Default: SLOW for `spin`, NORMAL otherwise.
     --rate HZ        controller_manager update rate override.
     --distance M     `floor` only: the distance you measured with a tape.
 
 Examples:
+    export ORCP_PORT=socket://192.168.1.15:3333    # station mode, set once
+    ./bridge_hardware_test.sh scan                 # ...or find it again
     ./bridge_hardware_test.sh link
     ./bridge_hardware_test.sh stack
     ./bridge_hardware_test.sh spin
@@ -62,7 +74,7 @@ USAGE
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        link|stack|spin|floor|stall) STAGE="$1"; shift ;;
+        link|stack|spin|floor|stall|scan) STAGE="$1"; shift ;;
         --port)     PORT="$2"; shift 2 ;;
         --preset)   PRESET="$2"; shift 2 ;;
         --rate)     RATE="$2"; shift 2 ;;
@@ -317,6 +329,99 @@ odom_x() {
         --field pose.pose.position.x | head -1
 }
 
+# ============================================================== STAGE: scan ==
+#
+# Find the bridge again after its DHCP lease has moved. Sweeps this machine's
+# own /24 for the ORCP port and asks each answering host to identify itself, so
+# a device that merely listens on 3333 is not mistaken for the robot.
+stage_scan() {
+    local p="${PORT##*:}"
+    case "$p" in ''|*[!0-9]*) p=3333 ;; esac
+    echo "############ SCAN: looking for an ORCP controller on port $p ############"
+    python3 - "$p" "$PORT" <<'PY'
+import socket, sys, re
+from concurrent.futures import ThreadPoolExecutor
+
+port = int(sys.argv[1])
+configured = sys.argv[2] if len(sys.argv) > 2 else ""
+
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try:
+    s.connect(("192.168.1.1", 9))       # any off-link address; picks our route
+    mine = s.getsockname()[0]
+finally:
+    s.close()
+
+# ⚠️ Sweep the subnet the BRIDGE was last known on, not ours.
+#
+# Inside a container our own address is on the Docker bridge network —
+# 172.17.0.x — and sweeping that finds nothing but other containers, however
+# well it is routed to the robot. The useful subnet is the one the last known
+# address sits in, because that is where a DHCP lease moves within.
+m = re.match(r"socket://(\d+\.\d+\.\d+)\.\d+:", configured or "")
+if m:
+    base = m.group(1)
+    where = f"{base}.x, from the configured address"
+else:
+    base = mine.rsplit(".", 1)[0]
+    where = f"{base}.x, this machine's own subnet"
+print(f"  this machine is {mine}; sweeping {where}")
+if base != mine.rsplit(".", 1)[0]:
+    print("  (a different subnet from ours — fine if it is routed, but if every")
+    print("   host answers or none do, run this from the Mac instead)")
+
+def listening(n):
+    addr = f"{base}.{n}"
+    try:
+        socket.create_connection((addr, port), timeout=0.6).close()
+        return addr
+    except Exception:
+        return None
+
+with ThreadPoolExecutor(max_workers=64) as pool:
+    hits = [a for a in pool.map(listening, range(1, 255)) if a]
+
+if not hits:
+    print(f"  nothing is listening on port {port} anywhere on this subnet.")
+    print("  The bridge is off, on another network, or its port differs.")
+    sys.exit(1)
+
+print(f"  {len(hits)} host(s) listening on {port}: {', '.join(hits)}")
+print()
+
+# Listening is not enough — ask each one who it is.
+found = []
+for addr in hits:
+    url = f"socket://{addr}:{port}"
+    try:
+        from orcp import ORCP
+        r = ORCP(url, timeout=2.0)
+        ok = r.ping()
+        i = r.info() if ok else None
+        r.close()
+        if ok and i:
+            print(f"  ✓ {url}")
+            print(f"      hw={i.hw} fw={i.fw} proto={i.proto} "
+                  f"vendor={i.vendor} model={i.model}")
+            found.append(url)
+        else:
+            print(f"  · {url} — listening, but did not answer PING (not ORCP)")
+    except Exception as exc:
+        print(f"  · {url} — listening, but not an ORCP controller ({exc})")
+
+print()
+if len(found) == 1:
+    print("  Use it:")
+    print(f"      export ORCP_PORT={found[0]}")
+elif len(found) > 1:
+    print("  ⚠️  MORE THAN ONE ORCP CONTROLLER ANSWERED. Pick deliberately —")
+    print("      check the serial or model above against the robot in front of you.")
+else:
+    print("  Nothing on this subnet identified itself as an ORCP controller.")
+    sys.exit(1)
+PY
+}
+
 # ============================================================== STAGE: link ==
 #
 # No ROS at all. This stage exists to separate "the bridge is broken" from "the
@@ -334,21 +439,59 @@ if not m:
     print(f"  {url} is a device path, not a socket URL — skipping the TCP check.")
     sys.exit(0)
 host, port = m.group(1), int(m.group(2))
+
+# Which way is the bridge configured? The advice for a failure is completely
+# different between the two, so work out which one this is before giving any.
+#
+#   AP mode      — the bridge runs its own network and is usually 192.168.4.1.
+#                  You must JOIN that network, which means leaving your own.
+#   station mode — the bridge joined an existing network and holds a DHCP
+#                  lease like 192.168.1.15. Nothing to join; but the address
+#                  is a lease, and a lease can move.
+def own_address():
+    """This machine's address on the route towards the bridge."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect((host, 9))      # no packet is sent; this just picks a route
+        return s.getsockname()[0]
+    except Exception:
+        return None
+    finally:
+        s.close()
+
+mine = own_address()
+ap_mode = host.startswith("192.168.4.")
+
 try:
     s = socket.create_connection((host, port), timeout=5)
     s.close()
-    print(f"  TCP connect to {host}:{port} OK")
+    print(f"  TCP connect to {host}:{port} OK   (this machine is {mine})")
 except Exception as exc:
     print(f"  FAIL: cannot reach {host}:{port} — {exc}")
+    print(f"  This machine is {mine}")
     print()
-    print("  Work outwards, in this order:")
-    print("    1. Is this machine on the robot's WiFi network?")
-    print("       In a container, the HOST must be on it; the container NATs out.")
-    print(f"    2. From the host:  nc -vz {host} {port}")
-    print("    3. Is the bridge powered and its LED showing a client?")
-    print("    4. Is something else already holding the port? The bridge")
-    print("       accepts ONE client — another terminal still attached will")
-    print("       look exactly like the robot being switched off.")
+    if ap_mode:
+        print("  That looks like AP mode: the bridge runs its own network.")
+        print("    1. Join the robot's WiFi network. In a container the HOST")
+        print("       must join it — the container NATs out through the host.")
+        print(f"    2. From the host:  nc -vz {host} {port}")
+    else:
+        print("  That looks like station mode: the bridge joined an existing")
+        print("  network and holds a DHCP lease.")
+        if mine and mine.rsplit(".", 1)[0] != host.rsplit(".", 1)[0]:
+            print(f"    ⚠️  DIFFERENT SUBNET: you are on {mine.rsplit('.', 1)[0]}.x")
+            print(f"        and the bridge is said to be on {host.rsplit('.', 1)[0]}.x.")
+            print("        Either the address is stale or you are on another network.")
+        print("    1. ⚠️  THE LEASE MAY HAVE MOVED. A bridge that reboots can come")
+        print("       back on a different address, and nothing announces it.")
+        print("       Find it again:   bridge_hardware_test.sh scan")
+        print("       Then fix it for good with a DHCP reservation on the router,")
+        print("       so this address stops being a moving target.")
+        print(f"    2. Is it up at all?   ping -c2 {host}")
+    print("    3. Is the bridge powered, and its LED showing a link?")
+    print("    4. Is something else already holding the port? The bridge accepts")
+    print("       ONE client — another terminal still attached, or a stack you")
+    print("       left running, looks exactly like the robot being switched off.")
     sys.exit(1)
 PY
 
@@ -685,6 +828,7 @@ EOF
 
 case "$STAGE" in
     link)  stage_link  ;;
+    scan)  stage_scan  ;;
     stack) stage_stack ;;
     spin)  stage_spin  ;;
     floor) stage_floor ;;
