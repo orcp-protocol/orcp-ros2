@@ -1,0 +1,692 @@
+#!/usr/bin/env bash
+#
+# Hardware bring-up for the ORCP ros2_control stack over a network bridge.
+#
+# This is the hardware half of the verification that the simulator cannot do:
+# a real controller truncates its int64 encoder totals to 32 bits, really
+# resyncs its encoders on ENABLE, really stalls when an encoder is unplugged,
+# and sits at the far end of a link with real latency. None of that is
+# reachable through a PTY.
+#
+# ⚠️ STAGED ON PURPOSE. Each stage is a separate invocation, and the stages
+# that move the robot are separate from the stages that do not. A single script
+# that connects and then drives is the wrong shape for hardware bring-up: by the
+# time you find out the geometry is wrong, the robot has already moved.
+#
+#     link    no motion.  Is the bridge there, is it the robot you think it is,
+#                         does its geometry match our config, how fast is it?
+#     stack   no motion.  Does the stack come up and claim the right interfaces?
+#     spin    MOVES.      Wheels OFF THE GROUND. Direction, counts, odometry.
+#     floor   MOVES.      Measured travel against /odom.
+#     stall   MOVES.      Unplug an encoder; watch the plugin re-base.
+#
+# Run them in that order. Do not skip `link` — it is the stage that catches the
+# wrong-geometry error that makes odometry silently wrong rather than visibly
+# broken.
+#
+# NOTE: no `set -u`. ROS 2's setup.bash references unbound variables.
+set -o pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PORT="${ORCP_PORT:-socket://192.168.4.1:3333}"
+PRESET=""
+RATE=""
+DISTANCE=""
+STAGE=""
+
+usage() {
+    sed -n '3,26p' "$0" | sed 's/^# \{0,1\}//'
+    cat <<'USAGE'
+
+Usage:
+    bridge_hardware_test.sh <stage> [options]
+
+Stages:
+    link | stack | spin | floor | stall
+
+Options:
+    --port URL       Controller URL. Default socket://192.168.4.1:3333
+                     (or $ORCP_PORT). A device path works too.
+    --preset NAME    ORCP preset. Default: SLOW for `spin`, NORMAL otherwise.
+    --rate HZ        controller_manager update rate override.
+    --distance M     `floor` only: the distance you measured with a tape.
+
+Examples:
+    ./bridge_hardware_test.sh link
+    ./bridge_hardware_test.sh stack
+    ./bridge_hardware_test.sh spin
+    ./bridge_hardware_test.sh floor --distance 2.015
+    ./bridge_hardware_test.sh stall
+USAGE
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        link|stack|spin|floor|stall) STAGE="$1"; shift ;;
+        --port)     PORT="$2"; shift 2 ;;
+        --preset)   PRESET="$2"; shift 2 ;;
+        --rate)     RATE="$2"; shift 2 ;;
+        --distance) DISTANCE="$2"; shift 2 ;;
+        -h|--help)  usage; exit 0 ;;
+        *) echo "unknown argument: $1" >&2; usage; exit 2 ;;
+    esac
+done
+[ -n "$STAGE" ] || { usage; exit 2; }
+
+# ---------------------------------------------------------------- safety ----
+#
+# Anything that can move the robot runs under this trap. A script that leaves
+# motors running because it hit an error is worse than no script.
+STACK_PID=""
+PUB_PID=""
+
+panic_stop() {
+    [ -n "$PUB_PID" ] && kill "$PUB_PID" 2>/dev/null
+
+    # ── Stage 1: let the stack stop the robot itself ────────────────────────
+    #
+    # SIGTERM first, and give it time. The plugin's own on_deactivate sends
+    # STOP, stops the heartbeat and disables the motors while it still holds a
+    # working connection — that is a far better safety path than anything we can
+    # do from out here, because it does not have to re-acquire the link.
+    #
+    # ⚠️ Wait for the NODE, not just the launcher. ros2_control_node outlives
+    # `ros2 launch` by a moment, and while it lives it still holds the port. On a
+    # WiFi bridge (one client only) our connection below cannot be made at all;
+    # on a PTY something worse happens — both processes can open it, and the node
+    # eats the replies to our commands. That is what makes a reconnect look half
+    # working, with some commands acknowledged and some silently unanswered.
+    if [ -n "$STACK_PID" ]; then
+        kill "$STACK_PID" 2>/dev/null
+        for _ in $(seq 1 40); do
+            kill -0 "$STACK_PID" 2>/dev/null || break
+            sleep 0.25
+        done
+        kill -9 "$STACK_PID" 2>/dev/null
+        for _ in $(seq 1 40); do
+            pgrep -x ros2_control_node > /dev/null 2>&1 || break
+            sleep 0.25
+        done
+        pkill -9 -x ros2_control_node 2>/dev/null
+        sleep 1          # let the OS reclaim the port
+    fi
+
+    # ── Stage 2: verify, and only then believe it ───────────────────────────
+    #
+    # ⚠️ READ THE STATE BACK. Do not trust an "OK" from stop().
+    #
+    # orcp-python's stop() is documented as never raising — "it is the thing you
+    # call in a finally:" — and stream_off() swallows every exception too. A
+    # script that prints "STOP: OK" off the back of those has printed nothing
+    # more than "the bytes were written", and an earlier version of this function
+    # did exactly that: it reported STREAM OFF and STOP succeeding while the link
+    # was dead and the controller had heard none of it. For a safety path that is
+    # the worst available lie.
+    #
+    # status() and disable() DO raise, so they are the only real evidence. This
+    # claims the robot is stopped if and only if the controller says so.
+    timeout 40 python3 - "$PORT" <<'PY'
+import sys, time
+
+try:
+    from orcp import ORCP
+except Exception as exc:
+    print(f"  [safety] cannot import the ORCP client: {exc}")
+    sys.exit(1)
+
+url = sys.argv[1]
+
+# Retry the whole connect-and-probe: the node may still be releasing the port.
+probe = None
+for attempt in range(6):
+    try:
+        r = ORCP(url, timeout=2.0)
+        s = r.status()                 # raises if nothing answers — a real probe
+        probe = (r, s)
+        break
+    except Exception as exc:
+        last = exc
+        try:
+            r.close()
+        except Exception:
+            pass
+        time.sleep(1.0)
+
+if probe is None:
+    print(f"  [safety] *** CANNOT REACH THE CONTROLLER: {last}")
+    print("  [safety] *** The robot's state is UNKNOWN. USE THE E-STOP.")
+    sys.exit(1)
+
+r, s = probe
+print(f"  [safety] reached the controller: enabled={s.enabled} fault={s.fault}")
+
+r.stream_off()                         # cannot fail; quiets the link regardless
+time.sleep(0.3)
+r.stop()                               # cannot fail either — verified below
+try:
+    r.disable()
+except Exception as exc:
+    print(f"  [safety] ENABLE OFF was not acknowledged: {exc}")
+
+ok = False
+try:
+    s2 = r.status()
+    moving = max(abs(s2.vl or 0.0), abs(s2.vr or 0.0))
+    print(f"  [safety] STATUS now: enabled={s2.enabled} fault={s2.fault} "
+          f"|v| max {moving:.3f} rad/s")
+    ok = (s2.enabled is False) or (moving < 0.05)
+except Exception as exc:
+    print(f"  [safety] *** could not confirm the final state: {exc}")
+
+try:
+    r.close()
+except Exception:
+    pass
+
+if ok:
+    print("  [safety] confirmed stopped.")
+    sys.exit(0)
+
+print("  [safety] *** THE CONTROLLER DOES NOT REPORT ITSELF STOPPED.")
+print("  [safety] *** USE THE E-STOP.")
+sys.exit(1)
+PY
+    rc=$?
+    if [ "$rc" = "124" ]; then
+        echo "  [safety] *** the controller did not answer within 40 s."
+        echo "  [safety] *** USE THE E-STOP."
+    fi
+}
+
+arm_safety_trap() { trap 'echo; echo "--- stopping ---"; panic_stop' EXIT INT TERM; }
+
+confirm_motion() {
+    cat <<EOF
+
+┌──────────────────────────────────────────────────────────────────────┐
+│  ⚠️  THE ROBOT IS ABOUT TO MOVE                                       │
+│                                                                      │
+│  $1
+│                                                                      │
+│  Before continuing, confirm:                                         │
+│    · the e-stop is within reach and you have tested it               │
+│    · the battery is charged (a sagging pack fakes encoder faults)    │
+│    · nothing is in the robot's path                                  │
+└──────────────────────────────────────────────────────────────────────┘
+
+EOF
+    printf "Type GO to continue, anything else to abort: "
+    read -r reply
+    [ "$reply" = "GO" ] || { echo "aborted."; exit 1; }
+}
+
+need_ros() {
+    source /opt/ros/jazzy/setup.bash
+    for ws in "$REPO_ROOT/install/setup.bash" /tmp/i/setup.bash; do
+        [ -f "$ws" ] && { source "$ws"; break; }
+    done
+
+    # ⚠️ Check the PACKAGE, not the workspace. A stale install/ from an older
+    # build sources perfectly happily and contains only orcp_ros2 — and the
+    # symptom is "Package 'orcp_ros2_control' not found" arriving three steps
+    # later, inside a launch file, long after the stage has started.
+    if ! ros2 pkg prefix orcp_ros2_control > /dev/null 2>&1; then
+        echo "error: orcp_ros2_control is not in the sourced workspace." >&2
+        echo "       A stale install/ directory will do this: it sources fine" >&2
+        echo "       but predates the package. Rebuild:" >&2
+        echo "         scripts/install_orcp_cpp.sh /path/to/orcp-cpp" >&2
+        echo "         colcon build" >&2
+        echo "       If orcp-cpp is missing, the package is SKIPPED rather than" >&2
+        echo "       failed — check the build output for the skip warning." >&2
+        exit 1
+    fi
+}
+
+launch_stack() {
+    local preset="$1" extra=""
+    need_ros
+
+    # ⚠️ update_rate is NOT a launch argument — it lives under controller_manager
+    # in controllers.yaml. `controllers:` IS a launch argument, so --rate works
+    # by writing a copy of the config with the rate substituted. Doing it the
+    # obvious way (update_rate:=N) fails: ros2 launch rejects the unknown
+    # argument and the stage dies before it reaches the robot.
+    if [ -n "$RATE" ]; then
+        sed "s/^    update_rate: .*/    update_rate: $RATE/" \
+            "$REPO_ROOT/src/orcp_ros2_control/config/controllers.yaml" \
+            > /tmp/controllers_rate.yaml
+        extra="controllers:=/tmp/controllers_rate.yaml"
+        echo "update_rate overridden to $RATE Hz (/tmp/controllers_rate.yaml)"
+    fi
+
+    # shellcheck disable=SC2086
+    ros2 launch orcp_ros2_control ros2_control_bringup.launch.py \
+        port:="$PORT" preset:="$preset" $extra > /tmp/stack.log 2>&1 &
+    STACK_PID=$!
+    echo "waiting for diff_drive_controller to go active..."
+    for _ in $(seq 1 60); do
+        # ⚠️ `timeout`, not a bare call. When controller_manager is not up,
+        # `ros2 control list_controllers` does not fail — it waits for a service
+        # that will never appear, and waits forever. Without this the operator
+        # gets a hung terminal instead of the diagnostic below, which is the
+        # worst possible outcome with a robot on the bench.
+        if timeout 5 ros2 control list_controllers 2>/dev/null \
+            | grep -q "diff_drive_controller.*active"; then
+            echo "  active."
+            return 0
+        fi
+        # If the launch has already died there is nothing left to wait for.
+        if ! kill -0 "$STACK_PID" 2>/dev/null; then
+            echo "FAIL: the stack exited before any controller became active."
+            break
+        fi
+        sleep 1
+    done
+    echo "FAIL: diff_drive_controller never activated."
+    echo "--- last 40 lines of the stack log ---"
+    tail -40 /tmp/stack.log
+    return 1
+}
+
+# Every ROS query below goes through `timeout` for the reason above: with no
+# publisher or no service, these block rather than fail.
+ros2_q() { timeout "${1:-10}" "${@:2}" 2>/dev/null; }
+
+# Publish a velocity command at 20 Hz in the background. diff_drive_controller
+# on Jazzy takes TwistStamped by default; fall back to Twist if this build does
+# not.
+start_driving() {
+    local lin="$1" ang="$2" topic=/diff_drive_controller/cmd_vel
+    local type; type=$(ros2_q 10 ros2 topic type $topic | head -1)
+    if [ "$type" = "geometry_msgs/msg/TwistStamped" ]; then
+        ros2 topic pub -r 20 $topic geometry_msgs/msg/TwistStamped \
+          "{header: {frame_id: base_link}, twist: {linear: {x: $lin}, angular: {z: $ang}}}" \
+          > /dev/null 2>&1 &
+    else
+        ros2 topic pub -r 20 $topic geometry_msgs/msg/Twist \
+          "{linear: {x: $lin}, angular: {z: $ang}}" > /dev/null 2>&1 &
+    fi
+    PUB_PID=$!
+}
+
+stop_driving() { [ -n "$PUB_PID" ] && kill "$PUB_PID" 2>/dev/null; PUB_PID=""; sleep 1; }
+
+odom_x() {
+    # `--once` waits for a message that may never come; 10 s or nothing.
+    ros2_q 10 ros2 topic echo /diff_drive_controller/odom --once \
+        --field pose.pose.position.x | head -1
+}
+
+# ============================================================== STAGE: link ==
+#
+# No ROS at all. This stage exists to separate "the bridge is broken" from "the
+# ROS stack is broken", which are otherwise very hard to tell apart — the
+# symptom of both is a hardware component that will not configure.
+stage_link() {
+    echo "############ LINK: $PORT ############"
+    echo
+    echo "### 1. Is anything listening?"
+    python3 - "$PORT" <<'PY' || exit 1
+import socket, sys, re
+url = sys.argv[1]
+m = re.match(r"socket://([^:]+):(\d+)$", url)
+if not m:
+    print(f"  {url} is a device path, not a socket URL — skipping the TCP check.")
+    sys.exit(0)
+host, port = m.group(1), int(m.group(2))
+try:
+    s = socket.create_connection((host, port), timeout=5)
+    s.close()
+    print(f"  TCP connect to {host}:{port} OK")
+except Exception as exc:
+    print(f"  FAIL: cannot reach {host}:{port} — {exc}")
+    print()
+    print("  Work outwards, in this order:")
+    print("    1. Is this machine on the robot's WiFi network?")
+    print("       In a container, the HOST must be on it; the container NATs out.")
+    print(f"    2. From the host:  nc -vz {host} {port}")
+    print("    3. Is the bridge powered and its LED showing a client?")
+    print("    4. Is something else already holding the port? The bridge")
+    print("       accepts ONE client — another terminal still attached will")
+    print("       look exactly like the robot being switched off.")
+    sys.exit(1)
+PY
+
+    echo
+    echo "### 2. Is it the controller you think it is?"
+    python3 - "$PORT" <<'PY' || exit 1
+import sys
+from orcp import ORCP
+r = ORCP(sys.argv[1], timeout=3.0)
+if not r.ping():
+    print("  FAIL: TCP connected but PING did not answer.")
+    print("  Something is listening on that port that is not an ORCP controller,")
+    print("  or the bridge is passing bytes to a serial port with nothing on it.")
+    sys.exit(1)
+print("  PING OK")
+i = r.info()
+print(f"  hw={i.hw}  fw={i.fw}  proto={i.proto}  vendor={i.vendor}  model={i.model}")
+r.close()
+PY
+
+    echo
+    echo "### 3. Geometry — does the device agree with our config?"
+    echo "    ⚠️  This is the check that matters most. diff_drive_controller takes"
+    echo "        wheel radius and separation from controllers.yaml, NOT from the"
+    echo "        device, and has no way to notice they disagree. A 2% error here"
+    echo "        is 2% of odometry error forever, with nothing in the logs."
+    # No `|| exit 1`: the result is captured in $geom and reported at the end of
+    # the stage, so a geometry mismatch does not hide the latency measurement.
+    python3 - "$PORT" "$REPO_ROOT" <<'PY'
+import sys, re, pathlib
+from orcp import ORCP
+
+r = ORCP(sys.argv[1], timeout=3.0)
+dev = {k: float(r.get(f"kin.{k}")) for k in ("wheel_radius", "track_width", "counts_per_rev")}
+r.close()
+print(f"  device: wheel_radius={dev['wheel_radius']}  track_width={dev['track_width']}"
+      f"  counts_per_rev={dev['counts_per_rev']:.0f}")
+
+# Passed in, not derived from __file__: this script is fed to python on stdin,
+# where __file__ does not exist at all.
+root = pathlib.Path(sys.argv[2])
+yaml = (root / "src/orcp_ros2_control/config/controllers.yaml").read_text()
+xacro = (root / "src/orcp_ros2_control/urdf/orcp_bot_ros2_control.urdf.xacro").read_text()
+
+def grab(text, pattern):
+    m = re.search(pattern, text)
+    return float(m.group(1)) if m else None
+
+ours = {
+    "controllers.yaml wheel_radius":     grab(yaml,  r"wheel_radius:\s*([\d.]+)"),
+    "controllers.yaml wheel_separation": grab(yaml,  r"wheel_separation:\s*([\d.]+)"),
+    "xacro wheel_radius":                grab(xacro, r'name="wheel_radius"\s+value="([\d.]+)"'),
+    "xacro wheel_separation":            grab(xacro, r'name="wheel_separation"\s+value="([\d.]+)"'),
+}
+expect = {"wheel_radius": dev["wheel_radius"], "wheel_separation": dev["track_width"]}
+
+bad = False
+for name, val in ours.items():
+    want = expect["wheel_radius"] if "radius" in name else expect["wheel_separation"]
+    if val is None:
+        print(f"  ?  {name}: could not parse"); bad = True
+    elif abs(val - want) < 1e-9:
+        print(f"  OK {name} = {val}")
+    else:
+        err = abs(val - want) / want * 100
+        print(f"  ⚠️  {name} = {val}, device says {want} — {err:.2f}% WRONG")
+        bad = True
+
+if dev["counts_per_rev"] == 0:
+    print("  ⚠️  counts_per_rev=0: this controller must not emit el/er, so there is")
+    print("      no wheel position. The stack will refuse to configure, by design.")
+    bad = True
+
+sys.exit(1 if bad else 0)
+PY
+    geom=$?
+
+    echo
+    echo "### 4. Encoder counts: present, integral, and how near a wrap?"
+    python3 - "$PORT" <<'PY'
+import sys, time
+from orcp import ORCP
+r = ORCP(sys.argv[1], timeout=3.0)
+frames = []
+r.stream_on(rate=20, callback=frames.append)
+time.sleep(2.0)
+r.stream_off(); r.close()
+print(f"  {len(frames)} frames in 2 s ({len(frames)/2.0:.1f} Hz)")
+if not frames:
+    print("  FAIL: the controller streamed nothing."); sys.exit(1)
+f = frames[-1]
+if f.el is None or f.er is None:
+    print("  FAIL: no el/er in the stream. Wheel position is not available.")
+    sys.exit(1)
+print(f"  el={f.el}  er={f.er}")
+WRAP = 2**31
+near = max(abs(f.el), abs(f.er)) / WRAP * 100
+print(f"  {near:.1f}% of the way to a 32-bit wrap at the current origin.")
+if near > 80:
+    print("  ⚠️  A wrap is likely during testing — which is a GOOD thing to catch,")
+    print("      but if odometry steps by a huge amount, that is the bug to look at.")
+PY
+
+    echo
+    echo "### 5. Link latency — can this bridge sustain the control loop?"
+    echo "    The plugin's write() does a blocking WHEEL round trip inside the"
+    echo "    control loop, so this number IS the control rate ceiling."
+    python3 - "$PORT" <<'PY'
+import sys, time, statistics
+from orcp import ORCP
+r = ORCP(sys.argv[1], timeout=3.0)
+
+# Zero velocity, and the motors are not enabled: this cannot move anything.
+def once():
+    t0 = time.perf_counter()
+    try:
+        r.wheel(0.0, 0.0)
+    except Exception:
+        r.ping()
+    return (time.perf_counter() - t0) * 1000.0
+
+for _ in range(20):          # warm the link up before measuring
+    once()
+samples = sorted(once() for _ in range(300))
+r.close()
+
+def pct(p): return samples[min(int(len(samples) * p), len(samples) - 1)]
+med, p95, p99, mx = statistics.median(samples), pct(0.95), pct(0.99), samples[-1]
+print(f"  min {samples[0]:.2f}  median {med:.2f}  p95 {p95:.2f}  "
+      f"p99 {p99:.2f}  max {mx:.2f}  ms   (n=300)")
+print()
+for hz in (50, 25, 20, 10):
+    budget = 1000.0 / hz
+    verdict = "OK" if p99 < budget * 0.5 else ("TIGHT" if p99 < budget else "TOO SLOW")
+    print(f"  {hz:3d} Hz: budget {budget:5.1f} ms, p99 {p99:6.2f} ms  ->  {verdict}")
+print()
+print("  Pick the fastest rate marked OK and set it in BOTH places:")
+print("    controller_manager update_rate: in config/controllers.yaml")
+print("    stream_rate: launch argument (keep it >= update_rate)")
+print()
+print("  ⚠️  Measured through the PYTHON client, not the C++ one the plugin uses.")
+print("      Over WiFi the link dominates and the difference is noise, but if this")
+print("      says OK and the stack still overruns, that gap is worth a look.")
+PY
+
+    echo
+    if [ "$geom" != "0" ]; then
+        echo '############ LINK: GEOMETRY MISMATCH - fix it before the floor stage ############'
+        return 1
+    fi
+    echo '############ LINK: OK - go on to the stack stage ############'
+}
+
+# ============================================================= STAGE: stack ==
+stage_stack() {
+    echo "############ STACK (no motion) ############"
+    arm_safety_trap
+    launch_stack "${PRESET:-NORMAL}" || return 1
+
+    echo
+    echo "--- hardware component ---"
+    ros2_q 10 ros2 control list_hardware_components | head -10
+    echo
+    echo "--- interfaces (expect 2 velocity commands, 2 velocity + 2 position states) ---"
+    ros2_q 10 ros2 control list_hardware_interfaces | head -14
+    echo
+    echo "--- controllers ---"
+    ros2_q 10 ros2 control list_controllers | head -6
+    echo
+    echo "--- what the plugin read off the device ---"
+    grep -iE "counts/rev|Preset|Configured for" /tmp/stack.log | tail -5
+
+    local pos
+    pos=$(ros2_q 10 ros2 control list_hardware_interfaces | grep -c "wheel_joint/position")
+    echo
+    if [ "$pos" = "2" ]; then
+        echo '############ STACK: OK - position states present. Go on to spin ############'
+    else
+        echo "############ STACK: ⚠️  expected 2 position state interfaces, found $pos ############"
+        return 1
+    fi
+}
+
+# ============================================================== STAGE: spin ==
+stage_spin() {
+    confirm_motion "WHEELS OFF THE GROUND. Put the robot on a block or box so
+│  both wheels spin freely. It will drive forward, then turn."
+    echo "############ SPIN (wheels off the ground) ############"
+    arm_safety_trap
+    # SLOW by default: duty limit 0.3, so the first motion on real hardware is
+    # gentle. It also reports hb_required=0, so this stage does NOT exercise the
+    # heartbeat — `floor` runs NORMAL and does.
+    launch_stack "${PRESET:-SLOW}" || return 1
+
+    echo
+    echo "--- forward, 4 s ---"
+    local before after
+    before=$(ros2_q 10 ros2 topic echo /joint_states --once | grep -A2 position | tail -2)
+    start_driving 0.15 0.0
+    sleep 4
+    stop_driving
+    after=$(ros2_q 10 ros2 topic echo /joint_states --once | grep -A2 position | tail -2)
+    echo "  wheel angles before: $before"
+    echo "  wheel angles after : $after"
+    echo
+    echo "  CHECK BY EYE:"
+    echo "    · both wheels turned FORWARD (the robot would have gone forward)"
+    echo "    · both angles INCREASED"
+    echo "    · odom x increased: $(odom_x)"
+    echo
+    echo "  ⚠️  If a wheel turns backwards, or one angle decreases, the sign"
+    echo "      convention is wrong on that side — fix it on the DEVICE"
+    echo "      (kin.invert_left / kin.invert_right), not in the URDF, so the"
+    echo "      Python node and this stack agree."
+
+    echo
+    echo "--- turn in place, 3 s ---"
+    start_driving 0.0 0.8
+    sleep 3
+    stop_driving
+    echo "  CHECK BY EYE: left wheel backward, right wheel forward (counter-clockwise"
+    echo "  seen from above). odom yaw should have increased."
+
+    echo
+    echo "--- plugin log ---"
+    grep -iE "fault|warn|overrun|re-based|stale" /tmp/stack.log | tail -10
+    echo
+    echo '############ SPIN done - if the directions were right, go on to floor ############'
+}
+
+# ============================================================= STAGE: floor ==
+stage_floor() {
+    confirm_motion "FLOOR RUN. Clear 3 m of flat floor. Mark the starting point
+│  under a FIXED point on the chassis. The robot drives straight at
+│  0.25 m/s for 8 s, roughly 2 m."
+    echo "############ FLOOR RUN ############"
+    arm_safety_trap
+    # NORMAL here, deliberately: it is the preset that declares hb_required=1,
+    # so this is the stage that proves the plugin's heartbeat keeps a
+    # heartbeat-gated controller alive through a sustained drive.
+    launch_stack "${PRESET:-NORMAL}" || return 1
+    grep -i "Preset" /tmp/stack.log | tail -1
+
+    echo
+    local x0 x1 t0 t1
+    x0=$(odom_x); t0=$(date +%s.%N)
+    start_driving 0.25 0.0
+    sleep 8
+    stop_driving
+    x1=$(odom_x); t1=$(date +%s.%N)
+
+    python3 - "$x0" "$x1" "$t0" "$t1" "${DISTANCE:-}" <<'PY'
+import sys
+x0, x1, t0, t1 = (float(a) for a in sys.argv[1:5])
+measured = sys.argv[5]
+d, dt = x1 - x0, t1 - t0
+print(f"  /odom says: {d:.4f} m in {dt:.2f} s  ->  {d/dt:.4f} m/s")
+if measured:
+    m = float(measured)
+    err = (d - m) / m * 100
+    print(f"  tape says : {m:.4f} m")
+    print(f"  error     : {err:+.2f} %")
+    print()
+    if abs(err) < 2:
+        print("  PASS. Within the tolerance used for the chassis calibration.")
+    else:
+        print("  ⚠️  OUT OF TOLERANCE. In order of likelihood:")
+        print("     1. wheel_radius / wheel_separation in controllers.yaml — the")
+        print("        `link` stage checks these against the device; re-read it.")
+        print("     2. wheel slip, which no amount of odometry maths will fix")
+        print("     3. kin.counts_per_rev wrong ON THE DEVICE")
+        print("     Note the SIGN: odom long means our radius is too big.")
+else:
+    print()
+    print("  Now measure the ACTUAL distance with a tape, then re-run with:")
+    print("      ./bridge_hardware_test.sh floor --distance <metres>")
+PY
+
+    echo
+    echo "--- overruns and faults during the run ---"
+    grep -icE "overrun" /tmp/stack.log | xargs -I{} echo "  overruns: {}"
+    grep -iE "fault|stale|re-based" /tmp/stack.log | tail -5
+}
+
+# ============================================================= STAGE: stall ==
+#
+# Plan item 6. This is the one check that only hardware can do: the simulator
+# has no encoder to unplug.
+stage_stall() {
+    confirm_motion "ENCODER FAULT TEST. The robot drives slowly while you UNPLUG
+│  ONE ENCODER. Keep the wheels OFF THE GROUND for this — the
+│  robot's behaviour during the fault is the thing under test."
+    echo "############ ENCODER STALL ############"
+    arm_safety_trap
+    launch_stack "${PRESET:-NORMAL}" || return 1
+
+    echo
+    echo "Driving slowly. Watch the log below."
+    start_driving 0.10 0.0
+    sleep 3
+
+    cat <<'EOF'
+
+  ──────────────────────────────────────────────────────────────────
+   NOW UNPLUG ONE ENCODER.
+
+   Expect, in order:
+     1. ! FAULT ENCODER_STALL from the controller
+     2. the motors stop — the fault is authoritative (ORCP v1.2 §6.3),
+        they have already stopped before we hear about it
+     3. the plugin reports the fault and refuses further commands
+
+   Then PLUG IT BACK IN and the stack will re-ENABLE. Expect:
+     4. "Encoder origin re-based" in the log
+     5. odom does NOT jump — the travel during the fault is unknown,
+        and reporting none of it is the honest answer
+  ──────────────────────────────────────────────────────────────────
+
+EOF
+    echo "Watching for 60 s (Ctrl-C to stop early)..."
+    timeout 60 tail -f /tmp/stack.log | grep --line-buffered -iE \
+        "fault|stall|re-based|enable|error|recover" || true
+
+    stop_driving
+    echo
+    echo "--- what odom did across the fault ---"
+    echo "  odom x now: $(odom_x)"
+    echo
+    echo "  ⚠️  THE FAILURE TO LOOK FOR is odom stepping by a large amount when"
+    echo "      the encoder is reconnected. That means the plugin integrated"
+    echo "      across the discontinuity instead of re-basing, and it is exactly"
+    echo "      the bug the re-base exists to prevent."
+}
+
+case "$STAGE" in
+    link)  stage_link  ;;
+    stack) stage_stack ;;
+    spin)  stage_spin  ;;
+    floor) stage_floor ;;
+    stall) stage_stall ;;
+esac
