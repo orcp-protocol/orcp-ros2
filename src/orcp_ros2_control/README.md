@@ -215,6 +215,22 @@ Needs `orcp-cpp` installed where `find_package(orcp)` can see it. It is a
 sibling repo rather than a package in this workspace: plain CMake, deliberately
 free of any ROS dependency so a non-ROS host can use the same client.
 
+> [!IMPORTANT]
+> **Without it, this package is skipped rather than failed.** `colcon build`
+> finishes cleanly and the Python node in [`orcp_ros2`](../orcp_ros2) builds as
+> normal — but nothing here is built or installed, so the hardware interface is
+> simply not there. The only sign is a warning in the build output, which colcon
+> summarises as `1 package had stderr output`.
+>
+> That is deliberate: `orcp-cpp` is not a ROS package, is not on rosdep, and is
+> not published, so a plain clone of this workspace cannot satisfy it, and a hard
+> failure would break the build for people who only want the Python node. In CI,
+> or any time a silent skip would hide a real break, turn it back into an error:
+>
+> ```bash
+> colcon build --cmake-args -DORCP_REQUIRE_CPP=ON
+> ```
+
 ```bash
 docker build -t orcp-ros2:jazzy .
 

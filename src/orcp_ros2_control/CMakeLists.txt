@@ -12,14 +12,57 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 find_package(ament_cmake REQUIRED)
+
+# The ORCP C++ client. Plain CMake, installed outside the ROS index — see
+# scripts/install_orcp_cpp.sh at the repo root.
+#
+# ⚠️ Looked up QUIET, and a miss SKIPS this package rather than failing it.
+#
+# orcp-cpp is not a ROS package, is not on rosdep, and is not published, so a
+# plain `git clone` of this workspace cannot satisfy it. With a REQUIRED lookup
+# that turned the workspace's own documented `colcon build` into a non-zero
+# exit for EVERYONE — including people who only want the Python node in
+# src/orcp_ros2, which does not depend on this package at all. The CMake error
+# they got named a missing config file, not a library they have no way to
+# obtain.
+#
+# ⚠️ The cost of skipping is that a missing dependency no longer stops the
+# build, so the warning below is the only thing standing between a user and a
+# silently absent plugin. Keep it at WARNING: that puts it on stderr, which
+# colcon surfaces as "1 package had stderr output" in the summary.
+option(ORCP_REQUIRE_CPP
+  "Fail the build when orcp-cpp is missing, instead of skipping this package" OFF)
+
+find_package(orcp QUIET)
+
+if(NOT orcp_FOUND)
+  set(_orcp_missing_msg
+    "the ORCP C++ client (orcp-cpp) was not found.\n"
+    "Nothing in this package is built or installed, so the ros2_control hardware "
+    "interface will NOT be available. The Python node in src/orcp_ros2 does not "
+    "depend on this package and is unaffected.\n"
+    "To build this package, install orcp-cpp where find_package(orcp) can see it, "
+    "then build again:\n"
+    "    scripts/install_orcp_cpp.sh /path/to/orcp-cpp\n"
+    "To make a missing orcp-cpp a hard error instead, as CI should: "
+    "-DORCP_REQUIRE_CPP=ON")
+
+  if(ORCP_REQUIRE_CPP)
+    message(FATAL_ERROR "orcp_ros2_control: " ${_orcp_missing_msg})
+  endif()
+
+  message(WARNING "orcp_ros2_control SKIPPED: " ${_orcp_missing_msg})
+
+  # Still register as an ament package, so the workspace stays consistent and
+  # colcon reports a clean finish rather than a crash in its own tooling.
+  ament_package()
+  return()
+endif()
+
 find_package(hardware_interface REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_lifecycle REQUIRED)
-
-# The ORCP C++ client. Plain CMake, installed outside the ROS index — see
-# scripts/install_orcp_cpp.sh at the repo root.
-find_package(orcp REQUIRED)
 
 add_library(orcp_ros2_control SHARED src/orcp_system.cpp)
 target_compile_features(orcp_ros2_control PUBLIC cxx_std_17)

@@ -94,6 +94,13 @@ ros2 launch orcp_ros2 sim_bringup.launch.py          # sim + driver
 ros2 run teleop_twist_keyboard teleop_twist_keyboard  # drive with the keyboard
 ```
 
+> [!NOTE]
+> That build **skips `orcp_ros2_control`**, because its C++ client `orcp-cpp` is
+> a sibling repo that a clone of this workspace does not bring with it. The build
+> stays green and `orcp_ros2` is unaffected; you'll see one warning saying the
+> package was skipped. Only building the ros2_control stack? See
+> [its README](src/orcp_ros2_control/README.md#building).
+
 ## Running on macOS / Windows (containerised)
 
 ROS 2 has no native macOS build, so run it in a Linux container. The included
