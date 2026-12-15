@@ -1,0 +1,106 @@
+<?xml version="1.0"?>
+<!-- Differential-drive robot for the ros2_control stack.
+
+     ⚠️ This is NOT the same model as orcp_ros2/urdf/orcp_bot.urdf, and the
+     difference is not cosmetic: that one declares both wheel joints as
+     type="fixed" because it exists only to give robot_state_publisher a shape
+     to draw. A fixed joint has no degree of freedom, so ros2_control cannot
+     attach interfaces to it and joint_state_broadcaster has nothing to publish.
+     The wheels here are `continuous` with an explicit axis.
+
+     ⚠️ Running this alongside the rclpy node in orcp_ros2 gives one device two
+     writers and the TF tree two sources for odom->base_link. Bring up one. -->
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="orcp_bot">
+
+  <!-- Link to the controller. A device path, or socket://host:port for a
+       network bridge such as the ESP32 one. -->
+  <xacro:arg name="port" default="/tmp/orcp"/>
+  <!-- SLOW or NORMAL. NORMAL is heartbeat-gated; the plugin starts the
+       heartbeat itself when this is NORMAL. -->
+  <xacro:arg name="preset" default="NORMAL"/>
+  <!-- 0 means "ask the controller" (kin.counts_per_rev over the protocol). -->
+  <xacro:arg name="counts_per_rev" default="0"/>
+  <!-- Telemetry rate in Hz. Keep it at or above the controller_manager rate,
+       or read() repeatedly sees the same frame. -->
+  <xacro:arg name="stream_rate" default="50"/>
+  <!-- How stale telemetry may get before read() reports the link dead. -->
+  <xacro:arg name="stream_timeout" default="0.5"/>
+
+  <!-- Geometry matches orcp_bot.urdf and the kin.* defaults on the device. -->
+  <!-- ⚠️ 0.049, not a round 0.050: this is what the reference simulator
+       reports for kin.wheel_radius, and the geometry here has to match the
+       device rather than the visualisation URDF. -->
+  <xacro:property name="wheel_radius" value="0.049"/>
+  <xacro:property name="wheel_separation" value="0.175"/>
+  <xacro:property name="wheel_width" value="0.02"/>
+
+  <link name="base_link">
+    <visual>
+      <geometry>
+        <box size="0.20 0.175 0.05"/>
+      </geometry>
+      <material name="blue">
+        <color rgba="0.10 0.35 0.85 1.0"/>
+      </material>
+    </visual>
+  </link>
+
+  <xacro:macro name="wheel" params="side reflect">
+    <link name="${side}_wheel">
+      <visual>
+        <origin rpy="1.5708 0 0" xyz="0 0 0"/>
+        <geometry>
+          <cylinder radius="${wheel_radius}" length="${wheel_width}"/>
+        </geometry>
+        <material name="dark">
+          <color rgba="0.12 0.12 0.12 1.0"/>
+        </material>
+      </visual>
+    </link>
+    <joint name="${side}_wheel_joint" type="continuous">
+      <parent link="base_link"/>
+      <child link="${side}_wheel"/>
+      <origin xyz="0 ${reflect * wheel_separation / 2} -0.015"/>
+      <!-- The wheel spins about the body's y axis. Without an axis the joint
+           has no defined direction of travel. -->
+      <axis xyz="0 1 0"/>
+    </joint>
+  </xacro:macro>
+
+  <xacro:wheel side="left" reflect="1"/>
+  <xacro:wheel side="right" reflect="-1"/>
+
+  <ros2_control name="orcp" type="system">
+    <hardware>
+      <plugin>orcp_ros2_control/OrcpSystem</plugin>
+      <param name="port">$(arg port)</param>
+      <param name="preset">$(arg preset)</param>
+      <param name="counts_per_rev">$(arg counts_per_rev)</param>
+      <param name="stream_rate">$(arg stream_rate)</param>
+      <param name="stream_timeout">$(arg stream_timeout)</param>
+      <!-- Naming the sides explicitly rather than relying on declaration
+           order. Getting them the wrong way round makes the robot turn the
+           wrong way and makes odometry disagree with reality in a way that
+           reads like a calibration fault. -->
+      <param name="left_wheel_joint">left_wheel_joint</param>
+      <param name="right_wheel_joint">right_wheel_joint</param>
+    </hardware>
+
+    <joint name="left_wheel_joint">
+      <command_interface name="velocity"/>
+      <state_interface name="velocity"/>
+      <!-- ⚠️ Remove the position interface, and switch to a velocity-only
+           controller, for a platform with kin.counts_per_rev=0. The plugin
+           fails to configure rather than inventing a position it cannot
+           measure. -->
+      <state_interface name="position"/>
+    </joint>
+
+    <joint name="right_wheel_joint">
+      <command_interface name="velocity"/>
+      <state_interface name="velocity"/>
+      <state_interface name="position"/>
+    </joint>
+  </ros2_control>
+
+</robot>

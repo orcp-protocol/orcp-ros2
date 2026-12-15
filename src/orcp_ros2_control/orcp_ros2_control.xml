@@ -1,0 +1,13 @@
+<library path="orcp_ros2_control">
+  <class name="orcp_ros2_control/OrcpSystem"
+         type="orcp_ros2_control::OrcpSystem"
+         base_class_type="hardware_interface::SystemInterface">
+    <description>
+      ros2_control system interface for an ORCP motor controller driving a
+      differential pair. Commands both wheels by velocity (rad/s) over ORCP
+      WHEEL, reports measured velocity from the controller's telemetry, and
+      integrates wheel position from the cumulative encoder counts standardised
+      as el/er in ORCP v1.2.
+    </description>
+  </class>
+</library>

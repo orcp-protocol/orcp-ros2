@@ -1,0 +1,279 @@
+# orcp_ros2_control
+
+A `ros2_control` hardware interface for ORCP motor controllers, so
+`diff_drive_controller` — and through it Nav2 and the rest of the standard
+control stack — can drive an ORCP device.
+
+## Which stack to run
+
+This repository now contains **two independent ways** to drive the same
+controller:
+
+| | `orcp_ros2` (rclpy node) | `orcp_ros2_control` (this package) |
+|---|---|---|
+| Interface | topics: `/cmd_vel`, `/wheel` | `ros2_control` interfaces |
+| Odometry | integrates **velocity**, in the node | integrates **wheel position**, in `diff_drive_controller` |
+| Needs encoders | no | yes, for position |
+| Nav2 / controller stack | not usable | usable |
+| Dependencies | Python only | C++, `orcp-cpp`, ros2_control |
+
+> [!WARNING]
+> **They are mutually exclusive — never run both.** Both command the same
+> controller and both publish `/odom` and the `odom`→`base_link` transform.
+> Running them together gives the device two writers and the TF tree two sources
+> for one edge, and the symptom is a robot that drifts or stutters rather than an
+> error message.
+
+The rclpy node remains the simpler on-ramp and is what the Frindo and teaching
+material depend on. Use this package when you want the standard control stack.
+
+## What it exports
+
+Per wheel joint:
+
+- **Command:** `velocity` (rad/s) → ORCP `WHEEL`
+- **State:** `velocity` (rad/s) from the controller's own measurement
+- **State:** `position` (rad), integrated from the cumulative encoder counts
+  that ORCP v1.2 §4 standardised as `el`/`er`
+
+`position` is what makes this worth having: `diff_drive_controller` with
+`position_feedback: true` integrates measured wheel travel rather than commanded
+velocity, so odometry no longer accumulates the error between what was asked for
+and what the wheels did.
+
+Measured against the reference simulator over a 20 s steady-state window at a
+commanded 0.25 m/s, reported odometry was **0.2498 m/s** — 0.1% off. The device's
+own telemetry was separately checked for self-consistency over the same kind of
+run: distance from `el`/`er` counts and distance from integrating `vl`/`vr` agreed
+to **0.02%** (1.3774 m against 1.3777 m), so the counts, the velocities and the
+conversion here all tell the same story.
+
+## Encoder counts
+
+The plugin reads `kin.counts_per_rev` from the controller over the protocol, so
+nothing is hardcoded, and converts counts to radians itself. Three details are
+worth knowing because they are the difference between odometry that works and
+odometry that looks plausible and is wrong:
+
+**The origin is arbitrary and the counter may wrap.** v1.2 §4 says so
+explicitly, and the two implementations this is verified against differ: MC1
+prints its `int64_t` totals through a `(long)` cast and wraps at 2³¹, while the
+reference simulator sends unbounded Python integers. The plugin uses only
+differences and folds a 32-bit wrap back into a small delta, so one
+implementation serves both. The known limit is that a single-sample jump larger
+than 2³¹ counts is read as a wrap — at 1440 counts/rev that is about 1.5 million
+wheel revolutions inside one frame, so it does not arise in practice.
+
+**Position is discontinuous across a feedback fault.** After an `ENCODER_STALL`
+the counts may have advanced arbitrarily, because a disconnected input counts
+electrical noise. The plugin re-bases its origin instead of integrating across
+the gap, which loses the travel that happened during the fault — that travel is
+genuinely unknown, and reporting none of it is the honest answer. The
+alternative is teleporting the pose estimate.
+
+**`ENABLE` is also a discontinuity.** MC1's `ENABLE` calls `encoder_resync()`,
+which discards the delta pending on the device. The plugin therefore re-bases on
+every `ENABLE` it issues, not only on a fault.
+
+## No encoders?
+
+A controller configured with `kin.counts_per_rev=0` must not emit `el`/`er` at
+all (v1.2 §4), because no count is defined. On such a platform:
+
+- remove the `position` state interfaces from the `<ros2_control>` block, and
+- use a controller that does not need them.
+
+If the URDF asks for `position` and the controller reports no counts, the plugin
+**fails to configure**, naming the cause. That is deliberate: the alternative
+would be silently reporting a wheel position nothing measured.
+
+> [!NOTE]
+> The capability check happens at **configure** time, not at export time. In
+> `hardware_interface` 4.x the framework creates interface handles from the URDF
+> before any hardware is configured, so a component cannot decide at export time
+> whether its device has encoders — the link is not open yet. Checking the URDF
+> declaration against the device at configure is both what the framework allows
+> and the louder failure.
+
+## Parameters
+
+Set in the `<hardware>` block of the URDF.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `port` | *(required)* | Device path, or `socket://host:port` for a network bridge |
+| `baudrate` | `115200` | Serial baud rate; ignored for a socket |
+| `preset` | `NORMAL` | ORCP preset. Any name the controller accepts, including a vendor one |
+| `heartbeat_interval` | `0.1` | Seconds between `HB`, when the preset needs one |
+| `stream_rate` | `50` | Telemetry rate (Hz). Keep at or above `update_rate` |
+| `stream_timeout` | `0.5` | How stale telemetry may get before `read()` reports the link dead |
+| `timeout` | `2.0` | Command round-trip timeout |
+| `counts_per_rev` | `0` | Override the controller's value; `0` means ask it |
+| `left_wheel_joint` | *(order)* | Which joint is the left wheel |
+| `right_wheel_joint` | *(order)* | Which joint is the right wheel |
+
+Name the two joints explicitly. Getting the sides the wrong way round is silent:
+the robot turns the wrong way and odometry disagrees with reality in a way that
+reads like a calibration fault. Omit them and the plugin takes URDF declaration
+order and logs which joint it took as which.
+
+> [!NOTE]
+> There is deliberately **no `cmd_timeout`** here, unlike the rclpy node.
+> `diff_drive_controller` already has `cmd_vel_timeout`, and two watchdogs on one
+> command path race — whichever fires first makes the other's timeout
+> meaningless. `stream_timeout` covers the different question of whether the
+> *link* is alive.
+
+## Lifecycle notes
+
+Telemetry starts at **configure**, not at activate. `ros2_control` defines
+INACTIVE as a state in which states can still be read, and the framework does
+call `read()` there — a component that streams only while active reports its link
+dead on every inactive cycle and drives itself into `on_error`. `ENABLE` and the
+heartbeat do belong to activate, and `STOP`/`DISABLE` to deactivate.
+
+The encoder re-base is armed with a **timestamp**, not a flag, and `read()` waits
+for a frame that arrived after it. A frame received before the discontinuity
+carries counts from the old series; re-basing onto it would adopt a stale origin
+and then integrate the real step on the following frame — precisely the jump the
+re-base exists to suppress.
+
+## The heartbeat is not inferred from the preset name
+
+The plugin asks the controller. ORCP §9 makes heartbeat monitoring an
+independent safety feature that a preset *may* require, declared per preset in
+the `PRESET` response — not implied by the preset being the "full" one. On the
+reference simulator:
+
+```
+OK PRESET name=SLOW   timeout_ms=0   enable_required=0 hb_required=0 duty_limit=0.300
+OK PRESET name=NORMAL timeout_ms=250 enable_required=1 hb_required=1 duty_limit=0.900
+```
+
+Guessing from the name is wrong in both directions. A Level 1 full preset
+reports `hb_required=0` and needs none, so a host that assumes otherwise sends
+traffic the controller ignores. The direction that hurts is the other one: a
+vendor preset under any name may require a heartbeat, and a host that sends none
+has its motors cut part way through a drive.
+
+If the controller does not declare the field at all, the plugin sends a
+heartbeat anyway and says so in the log. An unnecessary heartbeat costs a few
+bytes per interval; a missing required one stops the robot.
+
+## Behaviour on a fault
+
+A `! FAULT` push is authoritative: §6.3 means the motors have already stopped.
+The plugin latches the fault, logs it as an error, and stops sending `WHEEL` —
+the controller would reject every command until it is re-enabled, so sending
+them would only produce one `ERR` per cycle. State keeps flowing so the stack
+stays up. Recovery is a deactivate/activate cycle of the hardware component,
+which re-issues `ENABLE`.
+
+## Control rate and the blocking write
+
+`write()` sends `WHEEL` and waits for the response, inside the control cycle.
+Measured against the reference simulator over a PTY, with telemetry streaming at
+50 Hz and the heartbeat running, that round trip costs:
+
+| | ms |
+|---|---|
+| median | 0.28 |
+| p95 | 0.42 |
+| p99 | 0.51 |
+| max | 1.36 |
+
+So the wait is not what limits `update_rate` — 50 Hz leaves a 20 ms budget and
+the call uses under 1 ms of it.
+
+> [!WARNING]
+> Those are **simulator numbers over a pseudo-terminal, and they are a floor, not
+> a prediction for hardware.** A real 115200-baud serial link needs roughly 6 ms
+> just to shift the bytes of a command and its reply, before the controller has
+> done anything, and a TCP bridge over WiFi adds a variable amount more. Measure
+> on the actual link before raising `update_rate`, and treat an "Overrun
+> detected!" warning from the controller_manager as the signal that the cycle no
+> longer fits.
+
+> [!NOTE]
+> A container without `CAP_SYS_NICE` cannot get FIFO real-time scheduling —
+> `controller_manager` says so at startup — so occasional overruns there are
+> scheduling noise rather than evidence about this code.
+
+## The URDF is not the visualisation URDF
+
+`urdf/orcp_bot_ros2_control.urdf.xacro` is a different model from
+`orcp_ros2/urdf/orcp_bot.urdf`, and the difference is not cosmetic: that one
+declares both wheel joints `type="fixed"`, because it exists only to give
+`robot_state_publisher` a shape to draw. A fixed joint has no degree of freedom,
+so `ros2_control` cannot attach interfaces to it and `joint_state_broadcaster`
+has nothing to publish. The wheels here are `continuous` with an explicit
+`<axis>`.
+
+## Building
+
+Needs `orcp-cpp` installed where `find_package(orcp)` can see it. It is a
+sibling repo rather than a package in this workspace: plain CMake, deliberately
+free of any ROS dependency so a non-ROS host can use the same client.
+
+```bash
+docker build -t orcp-ros2:jazzy .
+
+docker run --rm -it \
+    -v "$PWD":/work/orcp-ros2 \
+    -v "$PWD/../orcp-cpp":/work/orcp-cpp \
+    orcp-ros2:jazzy bash
+
+# inside the container:
+/work/orcp-ros2/scripts/install_orcp_cpp.sh
+cd /work/orcp-ros2 && colcon build --packages-select orcp_ros2_control
+source install/setup.bash
+```
+
+> [!IMPORTANT]
+> Built against the **`hardware_interface` 4.x** API, where the framework creates
+> interface handles from the URDF and a component reaches them by name through
+> `set_state()`/`get_command()`. The older API — overriding
+> `export_state_interfaces()` to return a vector the component owns — is
+> deprecated there and is not used here. On an older Jazzy sync with
+> `hardware_interface` 3.x this package will not compile.
+
+## Running against the simulator
+
+```bash
+# terminal 1 — the reference simulator
+orcp-sim --link /tmp/orcp
+
+# terminal 2 — the stack
+ros2 launch orcp_ros2_control ros2_control_bringup.launch.py port:=/tmp/orcp
+
+# terminal 3 — drive it
+ros2 run teleop_twist_keyboard teleop_twist_keyboard \
+    --ros-args -r /cmd_vel:=/diff_drive_controller/cmd_vel
+```
+
+Check what came up:
+
+```bash
+ros2 control list_hardware_interfaces
+ros2 control list_controllers
+ros2 topic echo /diff_drive_controller/odom
+```
+
+## Real hardware
+
+Same launch file, pointed at the device:
+
+```bash
+ros2 launch orcp_ros2_control ros2_control_bringup.launch.py \
+    port:=/dev/ttyACM0
+
+# or over WiFi/TCP:
+ros2 launch orcp_ros2_control ros2_control_bringup.launch.py \
+    port:=socket://192.168.1.50:3333
+```
+
+`config/controllers.yaml` carries `wheel_separation` and `wheel_radius`. These
+must match `kin.*` on the device: the plugin reads `kin.counts_per_rev` itself,
+but `diff_drive_controller` does its own wheel-to-body conversion from this file.
+Set them wrong and odometry is wrong by exactly that ratio, with nothing in the
+logs to say so.

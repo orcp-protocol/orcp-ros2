@@ -17,6 +17,24 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3-pip \
     && rm -rf /var/lib/apt/lists/*
 
+# ros2_control, for the C++ hardware interface in src/orcp_ros2_control.
+#
+# ⚠️ This stack is an ALTERNATIVE to the Python node in src/orcp_ros2, not a
+# companion to it. Both command the same controller and both publish /odom and
+# the odom->base_link transform, so running the two at once gives the device two
+# writers and the TF tree two sources for one edge. Bring up one or the other.
+#
+# ros2-controllers brings diff_drive_controller and joint_state_broadcaster;
+# xacro is needed because the ros2_control URDF is a .xacro, unlike the plain
+# .urdf the visualisation node uses.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ros-jazzy-ros2-control \
+        ros-jazzy-ros2-controllers \
+        ros-jazzy-xacro \
+        build-essential \
+        cmake \
+    && rm -rf /var/lib/apt/lists/*
+
 # Cyclone DDS rather than Jazzy's default Fast DDS. The reason is memory: this
 # image has to come up inside 512 MB on a Pi Zero 2 W, and Cyclone's resident
 # set is the smaller of the two.
@@ -38,7 +56,27 @@ RUN pip install --no-cache-dir --break-system-packages \
 # node that streams continuously. See src/orcp_ros2/setup.py.
 RUN pip install --no-cache-dir --break-system-packages "orcp>=0.2.0"
 
+# The reference simulator, so the whole stack can be proved with no hardware
+# attached. 0.4.1 is a FLOOR for a reason: earlier versions emit el/er even when
+# configured with kin.counts_per_rev=0, which ORCP v1.2 §4 forbids, and which
+# would make the no-encoder degradation path untestable — the simulator would
+# report wheel position for a platform that has none.
+RUN pip install --no-cache-dir --break-system-packages "orcp-sim>=0.4.1"
+
 # Source ROS 2 in every interactive shell.
 RUN echo 'source /opt/ros/jazzy/setup.bash' >> /root/.bashrc
+
+# orcp-cpp, the C++ client the hardware interface links against, is NOT baked
+# into this image: it lives in a sibling repo outside this build context and is
+# not published yet. Mount it and install it at container start:
+#
+#   docker run --rm -it \
+#       -v "$PWD":/work/orcp-ros2 \
+#       -v "$PWD/../orcp-cpp":/work/orcp-cpp \
+#       orcp-ros2:jazzy \
+#       bash -lc '/work/orcp-ros2/scripts/install_orcp_cpp.sh && colcon build'
+#
+# The Python node in src/orcp_ros2 needs none of this — it uses the pip-installed
+# client above. Only src/orcp_ros2_control does.
 
 WORKDIR /work/orcp-ros2

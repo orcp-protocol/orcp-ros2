@@ -1,0 +1,62 @@
+# Controllers for the ORCP ros2_control stack.
+#
+# ⚠️ Geometry here must match kin.* on the device. The plugin reads
+# kin.counts_per_rev over the protocol because it needs it to convert counts to
+# radians, but diff_drive_controller does its own wheel-to-body conversion and
+# takes these two numbers from this file. Set them wrong and odometry is wrong
+# by exactly that ratio, with nothing in the logs to say so.
+controller_manager:
+  ros__parameters:
+    # At or below the telemetry rate in the URDF (default 50 Hz). Running the
+    # loop faster than frames arrive does not read anything new; it just reads
+    # the same frame several times.
+    update_rate: 50
+
+    joint_state_broadcaster:
+      type: joint_state_broadcaster/JointStateBroadcaster
+
+    diff_drive_controller:
+      type: diff_drive_controller/DiffDriveController
+
+diff_drive_controller:
+  ros__parameters:
+    left_wheel_names: ["left_wheel_joint"]
+    right_wheel_names: ["right_wheel_joint"]
+
+    # ⚠️ Must match kin.* ON THE DEVICE, which is not the same as the pretty
+    # number in the visualisation URDF: the reference simulator reports
+    # kin.wheel_radius=0.049, not 0.050. Using 0.050 here makes every odometry
+    # reading 2% long, silently — the plugin reads kin.counts_per_rev itself,
+    # but diff_drive_controller takes these two from this file and has no way to
+    # check them. Read them off the device before a floor run:
+    #   python3 -c "from orcp import ORCP; r=ORCP('/dev/ttyACM0'); \
+    #       print(r.get('kin.wheel_radius'), r.get('kin.track_width'))"
+    wheel_separation: 0.175
+    wheel_radius: 0.049
+
+    # Position state comes from el/er, so let the controller integrate position
+    # rather than velocity — that is the point of adopting the encoder fields.
+    position_feedback: true
+
+    base_frame_id: base_link
+    odom_frame_id: odom
+    enable_odom_tf: true
+
+    # ⚠️ The controller's own command watchdog. The plugin deliberately does NOT
+    # have a second one: two watchdogs on the same command path race, and the
+    # one that fires first makes the other's timeout meaningless.
+    cmd_vel_timeout: 0.5
+
+    # Conservative for a small indoor robot, and well inside what the SLOW and
+    # NORMAL presets allow.
+    linear.x.max_velocity: 0.6
+    linear.x.min_velocity: -0.6
+    linear.x.max_acceleration: 1.0
+    angular.z.max_velocity: 3.0
+    angular.z.min_velocity: -3.0
+    angular.z.max_acceleration: 3.0
+
+    # Covariances are a guess until a floor run measures them. Left visible
+    # rather than omitted, so nobody mistakes the defaults for measurements.
+    pose_covariance_diagonal: [0.001, 0.001, 0.001, 0.001, 0.001, 0.01]
+    twist_covariance_diagonal: [0.001, 0.001, 0.001, 0.001, 0.001, 0.01]

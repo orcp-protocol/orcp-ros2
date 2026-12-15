@@ -1,0 +1,41 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>orcp_ros2_control</name>
+  <version>0.1.0</version>
+  <description>
+    ros2_control hardware interface for ORCP-compliant motor controllers. Exports
+    velocity command interfaces and velocity/position state interfaces for a
+    differential pair, so diff_drive_controller and the rest of the standard
+    control stack can drive an ORCP device.
+  </description>
+  <maintainer email="jon@controlbits.com">ORCP Contributors</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>hardware_interface</depend>
+  <depend>pluginlib</depend>
+  <depend>rclcpp</depend>
+  <depend>rclcpp_lifecycle</depend>
+
+  <!-- The C++ ORCP client. Not a ROS package and not on rosdep: it is plain
+       CMake, deliberately kept free of any ROS dependency so a non-ROS host can
+       use the same client. Install it into the environment before building —
+       see scripts/install_orcp_cpp.sh. -->
+
+  <!-- Needed at runtime to expand the .xacro in urdf/, and to run the stack. -->
+  <exec_depend>xacro</exec_depend>
+  <exec_depend>controller_manager</exec_depend>
+  <exec_depend>diff_drive_controller</exec_depend>
+  <exec_depend>joint_state_broadcaster</exec_depend>
+  <exec_depend>robot_state_publisher</exec_depend>
+
+  <test_depend>ament_lint_auto</test_depend>
+  <test_depend>ament_cmake_gtest</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+    <hardware_interface plugin="${prefix}/orcp_ros2_control.xml"/>
+  </export>
+</package>

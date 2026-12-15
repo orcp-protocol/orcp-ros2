@@ -8,6 +8,29 @@ It works against real hardware **or**, with no hardware at all, the
 [ORCP simulator](https://github.com/orcp-protocol/orcp-sim) — so you can develop
 and prove the whole stack on a laptop.
 
+## Two stacks, one controller
+
+This workspace holds two independent ways to drive an ORCP device. Pick one.
+
+| | [`orcp_ros2`](src/orcp_ros2) | [`orcp_ros2_control`](src/orcp_ros2_control) |
+|---|---|---|
+| Interface | topics: `/cmd_vel`, `/wheel` | `ros2_control` interfaces |
+| Odometry from | integrated **velocity** | integrated **wheel position** (`el`/`er`) |
+| Needs encoders | no | yes, for position |
+| Nav2 / controller stack | not usable | usable |
+| Language | Python (`rclpy`) | C++ (`orcp-cpp` + ros2_control) |
+
+> [!WARNING]
+> **Never run both.** Both command the same controller and both publish `/odom`
+> and the `odom`→`base_link` transform, so running them together gives the device
+> two writers and the TF tree two sources for one edge. The symptom is a robot
+> that drifts or stutters, not an error message.
+
+The `rclpy` node below is the simpler on-ramp and is what the Frindo and
+teaching material depend on. For `diff_drive_controller`, Nav2, or anything else
+in the standard control stack, see
+[`src/orcp_ros2_control`](src/orcp_ros2_control/README.md).
+
 ## What the node does
 
 `orcp_driver`:
