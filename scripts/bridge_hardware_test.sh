@@ -227,6 +227,25 @@ confirm_motion() {
 └──────────────────────────────────────────────────────────────────────┘
 
 EOF
+    # ⚠️ A motion stage requires a terminal, and that is a safety property, not
+    # an inconvenience. Over `ssh host 'command'` there is no TTY, so the read
+    # below would take EOF and abort — correct, but it looks like a bug rather
+    # than a refusal. Worse, whoever is driving the session over SSH may not be
+    # the person standing next to the robot, and the confirmation is meaningless
+    # unless it comes from someone who can see it and reach the e-stop.
+    #
+    # There is deliberately NO flag to skip this.
+    if [ ! -t 0 ]; then
+        echo "REFUSED: no terminal on stdin, so nobody can confirm this."
+        echo
+        echo "  A stage that moves the robot has to be confirmed by someone who"
+        echo "  can see it and reach the e-stop. Run it from an interactive shell"
+        echo "  ON the robot's host:"
+        echo "      ssh -t <host> 'cd <workspace> && scripts/bridge_hardware_test.sh $STAGE'"
+        echo "  or log in and run it there."
+        exit 1
+    fi
+
     printf "Type GO to continue, anything else to abort: "
     read -r reply
     [ "$reply" = "GO" ] || { echo "aborted."; exit 1; }
