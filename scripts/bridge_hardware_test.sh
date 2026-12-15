@@ -253,8 +253,16 @@ EOF
 
 need_ros() {
     source /opt/ros/jazzy/setup.bash
-    for ws in "$REPO_ROOT/install/setup.bash" /tmp/i/setup.bash; do
-        [ -f "$ws" ] && { source "$ws"; break; }
+    # The repo root is itself a colcon workspace, but it is just as often
+    # checked out INSIDE one — on the ROSCon demo Pi the tree is ~/orcp_ws with
+    # this repo under it, so install/ is two levels up, not here. Try $COLCON_WS
+    # first for anything stranger than either.
+    for ws in "${COLCON_WS:+$COLCON_WS/install/setup.bash}" \
+              "$REPO_ROOT/install/setup.bash" \
+              "$REPO_ROOT/../../install/setup.bash" \
+              "$HOME/orcp_ws/install/setup.bash" \
+              /tmp/i/setup.bash; do
+        [ -n "$ws" ] && [ -f "$ws" ] && { source "$ws"; break; }
     done
 
     # ⚠️ Check the PACKAGE, not the workspace. A stale install/ from an older
