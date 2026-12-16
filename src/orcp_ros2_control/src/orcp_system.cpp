@@ -780,6 +780,19 @@ hardware_interface::return_type OrcpSystem::write(
         return hardware_interface::return_type::OK;
     }
 
+    // What actually goes on the wire, once a second while something is being
+    // commanded. Diagnosing the turn-in-place failure of 2026-12-16 was slow
+    // precisely because the commanded values were never recorded anywhere: the
+    // board was cleared by driving each wheel each way directly, and write()
+    // was cleared by reading it, which left the commanded numbers as the only
+    // unobserved link in the chain. One line per second while moving is a small
+    // price for never being in that position again.
+    if (left != 0.0 || right != 0.0) {
+        RCLCPP_INFO_THROTTLE(
+            get_logger(), *get_clock(), 1000,
+            "WHEEL commanded: left=%.4f right=%.4f rad/s", left, right);
+    }
+
     try {
         client_->wheel(left, right);
     } catch (const orcp::CommandError& exc) {

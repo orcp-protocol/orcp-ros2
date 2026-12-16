@@ -1075,6 +1075,9 @@ TURN
 
     echo
     echo "--- plugin log ---"
+    echo "  what the plugin actually put on the wire:"
+    grep -iE "WHEEL commanded" /tmp/stack.log | tail -8 | sed 's/^/    /'
+    echo
     grep -iE "fault|warn|overrun|re-based|stale" /tmp/stack.log | tail -10
     echo
     echo '############ SPIN done - if the directions were right, go on to floor ############'
