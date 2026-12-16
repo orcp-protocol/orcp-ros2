@@ -123,8 +123,8 @@ def generate_launch_description():
             default_value="0.17655",
             description="Wheel separation in metres. Must match kin.track_width "
                         "on the device AND the controllers file. Override for a "
-                        "device that rounds its stored config, such as the "
-                        "reference simulator (0.177).",
+                        "device that holds a different value, such as the "
+                        "reference simulator (0.175).",
         ),
         DeclareLaunchArgument(
             "controllers",

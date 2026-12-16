@@ -41,14 +41,18 @@
        regression against that, which is why the plugin now reads the same two
        keys and refuses to configure when they disagree with these. Change one
        and you will be told, rather than quietly getting wrong odometry. -->
-       ⚠️ Overridable, because a device that ROUNDS its stored config cannot be
-       matched by a literal here. The reference simulator rounds kin.track_width
-       to 3 decimal places, so it reports 0.177 for a board whose real value is
-       0.17655 and the check below fails on representation alone. Point the
-       launch at the value the device actually reports:
-           ros2 launch ... wheel_separation:=0.177
-       Real MC1 firmware formats config as %d.%06d, so this does not arise on
-       hardware; it is the simulator that cannot hold the number. -->
+       ⚠️ Overridable, because another device may simply hold a different
+       number. The reference simulator does: both its `base` and `mc1` profiles
+       store kin.track_width = 0.175, not MC1's 0.17655, so the check below
+       fails against the simulator unless the launch is pointed at the
+       simulator's value:
+           ros2 launch ... wheel_separation:=0.175
+       ⚠️ This comment used to say 0.177, on the theory that the simulator
+       ROUNDED 0.17655 to three places. It does not round, and 0.177 is not a
+       value any device here reports -- following that advice made the plugin
+       refuse to start against the simulator with a 1.14% geometry mismatch,
+       which is the package's own on-ramp failing at the first step. Measured
+       in the container 2026-12-16. -->
   <xacro:arg name="wheel_radius" default="0.05"/>
   <xacro:arg name="wheel_separation" default="0.17655"/>
   <xacro:property name="wheel_radius" value="$(arg wheel_radius)"/>

@@ -80,12 +80,25 @@ every `ENABLE` it issues, not only on a fault.
 A controller configured with `kin.counts_per_rev=0` must not emit `el`/`er` at
 all (v1.2 §4), because no count is defined. On such a platform:
 
-- remove the `position` state interfaces from the `<ros2_control>` block, and
-- use a controller that does not need them.
+- remove the `position` state interfaces from the `<ros2_control>` block, **and**
+- set `position_feedback: false` in `controllers.yaml`.
+
+> [!IMPORTANT]
+> Both steps are needed. Removing the interfaces alone is not enough: this
+> package ships `position_feedback: true`, so `diff_drive_controller` goes on
+> demanding position and refuses to activate with
+> `Unable to activate controller 'diff_drive_controller' since the state
+> interface 'left_wheel_joint/position' is not available.` That is a correct,
+> loud failure rather than a bug, but it looks like one if you have only done
+> half the change. Verified against the reference simulator with
+> `kin.counts_per_rev=0` on 2026-12-16: with both steps the stack comes up
+> velocity-only; with only the first it stops exactly as quoted.
 
 If the URDF asks for `position` and the controller reports no counts, the plugin
-**fails to configure**, naming the cause. That is deliberate: the alternative
-would be silently reporting a wheel position nothing measured.
+**fails to configure**, naming the cause, and `resource_manager` reports
+`Failed to 'configure' hardware 'orcp'` with no controller reaching active.
+That is deliberate: the alternative would be silently reporting a wheel
+position nothing measured.
 
 > [!NOTE]
 > The capability check happens at **configure** time, not at export time. In
@@ -255,17 +268,44 @@ source install/setup.bash
 
 ## Running against the simulator
 
+> [!IMPORTANT]
+> **The simulator's geometry is not this package's defaults, so it needs
+> overrides.** The defaults here describe real MC1 hardware
+> (`wheel_radius=0.05`, `wheel_separation=0.17655`). The simulator's `base`
+> profile reports `0.049` and `0.175`, and its `mc1` profile `0.05` and
+> `0.175`. The plugin checks both against the device and refuses to configure
+> on a mismatch — which is the point of the check, but it means a bare
+> `orcp-sim --link /tmp/orcp` with a bare launch brings up **nothing**:
+> `GEOMETRY MISMATCH ... kin.wheel_radius=0.049 — 2.04% out`, then
+> `Failed to 'configure' hardware 'orcp'`, with no controller reaching active.
+> Use the `mc1` profile and override the separation, as below. Measured in the
+> container on 2026-12-16; the earlier instructions here did not work.
+
 ```bash
-# terminal 1 — the reference simulator
-orcp-sim --link /tmp/orcp
+# terminal 1 — the reference simulator.
+# --profile mc1 so kin.wheel_radius is 0.05, matching this package's default.
+orcp-sim --profile mc1 --link /tmp/orcp
+
+# terminal 2 — a controllers file matching the simulator's track width.
+# ⚠️ Overriding the LAUNCH argument alone satisfies the plugin's check and
+# still leaves diff_drive_controller scaling odometry by 0.17655, because the
+# controller takes its geometry from this file and not from the launch.
+sed 's/wheel_separation: .*/wheel_separation: 0.175/' \
+    "$(ros2 pkg prefix orcp_ros2_control)/share/orcp_ros2_control/config/controllers.yaml" \
+    > /tmp/sim_controllers.yaml
 
 # terminal 2 — the stack
-ros2 launch orcp_ros2_control ros2_control_bringup.launch.py port:=/tmp/orcp
+ros2 launch orcp_ros2_control ros2_control_bringup.launch.py \
+    port:=/tmp/orcp wheel_separation:=0.175 controllers:=/tmp/sim_controllers.yaml
 
 # terminal 3 — drive it
 ros2 run teleop_twist_keyboard teleop_twist_keyboard \
     --ros-args -r /cmd_vel:=/diff_drive_controller/cmd_vel
 ```
+
+That brings up both controllers with no geometry mismatch. For the `base`
+profile instead, add `wheel_radius:=0.049` and set the same value in the
+controllers file.
 
 Check what came up:
 
