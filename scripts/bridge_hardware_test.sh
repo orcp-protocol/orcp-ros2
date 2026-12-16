@@ -59,10 +59,11 @@ Options:
                      moving in the first place.
     --preset NAME    ORCP preset. Default: SLOW for `spin`, NORMAL otherwise.
     --rate HZ        controller_manager update rate override.
-    --distance M     `floor` only: a tape distance known in advance, for a
-                     repeatable rig. Normally leave it off -- the stage asks
-                     for the measurement after the run, which is the only
-                     order in which the figure can describe THAT run.
+    --distance D     `floor` only: a tape distance known in advance, for a
+                     repeatable rig. Metres, or with a unit: 2.05, 2050mm,
+                     205cm. Normally leave it off -- the stage asks for the
+                     measurement after the run, which is the only order in
+                     which the figure can describe THAT run.
 
 Examples:
     export ORCP_PORT=socket://192.168.1.15:3333    # station mode, set once
@@ -1130,6 +1131,35 @@ TURN
 }
 
 # ============================================================= STAGE: floor ==
+# ⚠️ The tape figure is typed by hand at the robot, and the units are the easy
+# thing to get wrong. A ~2 m run measured as "2164" is millimetres; taken as
+# metres it yields an error of -99.9 % and a verdict blaming the wheel radius,
+# which is a confident wrong answer -- the worst kind. So: accept an explicit
+# unit, and refuse a bare number that cannot be metres on a 3 m run rather than
+# computing a verdict from it.
+#
+# Prints "OK <metres>" or "ERR <reason>" on stdout, so the caller can tell the
+# two apart without juggling stderr.
+to_metres() {
+    printf '%s' "$1" | python3 -c '
+import re, sys
+raw = sys.stdin.read().strip().lower().replace(" ", "")
+mt = re.fullmatch(r"([-+]?[0-9]*\.?[0-9]+)(mm|cm|m)?", raw)
+if not mt:
+    print("ERR could not read %r as a distance" % raw); sys.exit(0)
+v, unit = float(mt.group(1)), mt.group(2)
+if v <= 0:
+    print("ERR a distance must be positive"); sys.exit(0)
+if unit:
+    v *= {"mm": 0.001, "cm": 0.01, "m": 1.0}[unit]
+elif v > 20:
+    print("ERR %g cannot be metres -- this run is about 2 m. If you measured in "
+          "millimetres type %smm; in centimetres, %scm."
+          % (v, mt.group(1), mt.group(1)))
+    sys.exit(0)
+print("OK %.6f" % v)'
+}
+
 stage_floor() {
     confirm_motion "FLOOR RUN. Clear 3 m of flat floor. Mark the starting point
 │  under a FIXED point on the chassis. The robot drives straight at
@@ -1177,30 +1207,48 @@ stage_floor() {
     # originally documented it meant driving twice and comparing mismatched
     # runs. It is still accepted, for a rig where the distance is known in
     # advance, but asking afterwards is the only order that describes THIS run.
-    local measured="${DISTANCE:-}"
-    if [ -z "$measured" ]; then
+    local measured="${DISTANCE:-}" metres="" verdict="" _try
+    if [ -n "$measured" ]; then
+        verdict="$(to_metres "$measured")"
+        case "$verdict" in
+            OK\ *) metres="${verdict#OK }" ;;
+            *)     echo "  ⚠️ --distance $measured: ${verdict#ERR }"
+                   echo "  No comparison made; the drive itself is still reported." ;;
+        esac
+    else
         echo
         echo "  Measure the distance travelled now, from the mark to the same"
         echo "  fixed point on the chassis."
-        printf '  Distance in metres (or press enter to skip): '
-        read -r measured
+        for _try in 1 2 3; do
+            printf '  Distance -- metres, or with a unit (2.05, 2050mm, 205cm).'
+            printf '\n  Press enter to skip: '
+            read -r measured
+            [ -z "$measured" ] && break
+            verdict="$(to_metres "$measured")"
+            case "$verdict" in
+                OK\ *) metres="${verdict#OK }"; break ;;
+                *)     echo "  ⚠️ ${verdict#ERR }" ;;
+            esac
+        done
+        if [ -n "$measured" ] && [ -z "$metres" ]; then
+            echo "  Giving up on the measurement. The drive itself is still"
+            echo "  reported below, and the figure can be compared by hand."
+        fi
     fi
 
-    python3 - "$x0" "$x1" "$t0" "$t1" "$measured" <<'PY'
+    python3 - "$x0" "$x1" "$t0" "$t1" "$metres" <<'PY'
 import sys
 x0, x1, t0, t1 = (float(a) for a in sys.argv[1:5])
 measured = sys.argv[5].strip()
 d, dt = x1 - x0, t1 - t0
 print(f"  /odom says: {d:.4f} m in {dt:.2f} s  ->  {d/dt:.4f} m/s")
 if measured:
-    # Typed by hand, so it can be anything at all.
+    # Already validated and normalised to metres by to_metres(); this guard
+    # only catches a future caller that forgets to do that.
     try:
         m = float(measured)
     except ValueError:
-        print(f"  (could not read '{measured}' as a number; no comparison made)")
-        raise SystemExit(0)
-    if m <= 0:
-        print("  (a distance must be positive; no comparison made)")
+        print(f"  (internal: '{measured}' is not a number of metres)")
         raise SystemExit(0)
     err = (d - m) / m * 100
     print(f"  tape says : {m:.4f} m")
