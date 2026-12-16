@@ -92,15 +92,37 @@ done
 STACK_PID=""
 PUB_PID=""
 
+# PIDs with the tty open, ourselves excluded. Empty for socket://, where a TCP
+# bridge has no descriptor we can see from this side.
+#
+# /proc, not fuser or lsof: both want root for another user's processes, and a
+# process of our OWN user — the demo service runs as the same user we do — is
+# visible here with no privileges at all.
+port_holder_pids() {
+    case "$PORT" in socket://*) return 0 ;; esac
+    local dev; dev="$(readlink -f "$PORT" 2>/dev/null || echo "$PORT")"
+    local fd pid
+    for fd in /proc/[0-9]*/fd/*; do
+        [ -L "$fd" ] || continue
+        if [ "$(readlink -f "$fd" 2>/dev/null)" = "$dev" ]; then
+            pid="${fd#/proc/}"; pid="${pid%%/*}"
+            [ "$pid" = "$$" ] && continue
+            printf '%s ' "$pid"
+        fi
+    done
+}
+
 panic_stop() {
     [ -n "$PUB_PID" ] && kill "$PUB_PID" 2>/dev/null
 
     # ── Stage 1: let the stack stop the robot itself ────────────────────────
     #
-    # SIGTERM first, and give it time. The plugin's own on_deactivate sends
+    # SIGINT first, and give it time. The plugin's own on_deactivate sends
     # STOP, stops the heartbeat and disables the motors while it still holds a
     # working connection — that is a far better safety path than anything we can
-    # do from out here, because it does not have to re-acquire the link.
+    # do from out here, because it does not have to re-acquire the link. So the
+    # job of this function is mostly to let that happen and then check it did,
+    # escalating only when it did not.
     #
     # ⚠️ Wait for the NODE, not just the launcher. ros2_control_node outlives
     # `ros2 launch` by a moment, and while it lives it still holds the port. On a
@@ -109,17 +131,69 @@ panic_stop() {
     # eats the replies to our commands. That is what makes a reconnect look half
     # working, with some commands acknowledged and some silently unanswered.
     if [ -n "$STACK_PID" ]; then
-        kill "$STACK_PID" 2>/dev/null
+        # ⚠️ INTERRUPT THE NODE FIRST, WHILE THE LAUNCHER IS STILL ALIVE.
+        #
+        # The order here was wrong and it cost a working safety path. It used to
+        # kill the launcher first and only then go looking for whatever still
+        # held the port, which produced a robot stopped by the board's HEARTBEAT
+        # watchdog — a latched fault and a watchdog interval of delay — on every
+        # single hardware run.
+        #
+        # SIGINT to ros2_control_node drives the component through deactivate and
+        # then shutdown, and the plugin stops, disables and drops the heartbeat
+        # over a link that is still up. Measured on hardware 2026-12-16: this
+        # order leaves the board at `enabled=False fault=None vl=0 vr=0`, where
+        # killing the launcher first left `fault=HEARTBEAT` every time.
+        #
+        # ⚠️ Killing the launcher first also breaks the diagnosis of all this:
+        # the node's stdout is piped through the launcher, so `-9` on the
+        # launcher silently discards everything the node logs while shutting
+        # down. An earlier pass of this work read that silence as "on_deactivate
+        # never runs" and went looking for a bug in the plugin that was not
+        # there. Leave the launcher up until the node has gone.
+        local held; held="$(port_holder_pids)"
+        if [ -n "$held" ]; then
+            echo "  [safety] interrupting the node (pid(s):$held) so it can park the robot"
+            for _pid in $held; do kill -INT "$_pid" 2>/dev/null; done
+        fi
+        for _ in $(seq 1 40); do
+            held="$(port_holder_pids)"
+            [ -z "$held" ] && break
+            sleep 0.25
+        done
+
+        # Only now the launcher. With the node already gone this is usually a
+        # formality, and `ros2 launch` exits on its own once its nodes have.
+        kill -INT "$STACK_PID" 2>/dev/null
         for _ in $(seq 1 40); do
             kill -0 "$STACK_PID" 2>/dev/null || break
             sleep 0.25
         done
         kill -9 "$STACK_PID" 2>/dev/null
-        for _ in $(seq 1 40); do
-            pgrep -x ros2_control_node > /dev/null 2>&1 || break
-            sleep 0.25
-        done
-        pkill -9 -x ros2_control_node 2>/dev/null
+
+        # Last resort. Reaching this means the clean shutdown did not happen and
+        # the board's watchdog is what will stop the robot — which works, but
+        # late and with a latched fault. The verification below reports which of
+        # the two actually occurred, so the difference is never guesswork.
+        #
+        # ⚠️ By pid, never `pkill -f ros2_control_node` — that pattern would also
+        # kill an unrelated controller_manager driving different hardware here.
+        held="$(port_holder_pids)"
+        if [ -n "$held" ]; then
+            echo "  [safety] pid(s):$held still hold $PORT after SIGINT — forcing"
+            for _pid in $held; do kill -9 "$_pid" 2>/dev/null; done
+            sleep 1
+        fi
+
+        # On socket:// there is no descriptor to watch, so fall back to the
+        # process — matched on the full command line, not the truncated name.
+        case "$PORT" in socket://*)
+            for _ in $(seq 1 40); do
+                pgrep -f '[r]os2_control_node' > /dev/null 2>&1 || break
+                sleep 0.25
+            done ;;
+        esac
+
         sleep 1          # let the OS reclaim the port
     fi
 
@@ -468,20 +542,7 @@ PY
 check_port_free() {
     case "$PORT" in socket://*) return 0 ;; esac   # only a tty has this problem
     local dev; dev="$(readlink -f "$PORT" 2>/dev/null || echo "$PORT")"
-    local holders=""
-
-    # /proc, not fuser or lsof: both want root for other users' processes,
-    # whereas a process of our OWN user is visible here with no privileges —
-    # and that is exactly the case that matters, since the demo service runs as
-    # the same user we are.
-    for fd in /proc/[0-9]*/fd/*; do
-        [ -L "$fd" ] || continue
-        if [ "$(readlink -f "$fd" 2>/dev/null)" = "$dev" ]; then
-            local pid="${fd#/proc/}"; pid="${pid%%/*}"
-            [ "$pid" = "$$" ] && continue
-            holders="$holders $pid"
-        fi
-    done
+    local holders; holders="$(port_holder_pids)"
 
     if [ -n "$holders" ]; then
         echo "REFUSED: something else already has $dev open."
