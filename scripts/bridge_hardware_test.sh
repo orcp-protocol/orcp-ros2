@@ -59,7 +59,10 @@ Options:
                      moving in the first place.
     --preset NAME    ORCP preset. Default: SLOW for `spin`, NORMAL otherwise.
     --rate HZ        controller_manager update rate override.
-    --distance M     `floor` only: the distance you measured with a tape.
+    --distance M     `floor` only: a tape distance known in advance, for a
+                     repeatable rig. Normally leave it off -- the stage asks
+                     for the measurement after the run, which is the only
+                     order in which the figure can describe THAT run.
 
 Examples:
     export ORCP_PORT=socket://192.168.1.15:3333    # station mode, set once
@@ -1167,14 +1170,38 @@ stage_floor() {
     x1=$(odom_x) || { echo "  ⚠️ odometry unreadable AFTER the run; distance unknown."; return 1; }
     t1=$(date +%s.%N)
 
-    python3 - "$x0" "$x1" "$t0" "$t1" "${DISTANCE:-}" <<'PY'
+    # ⚠️ ASK FOR THE TAPE FIGURE NOW, after the robot has stopped and before
+    # anything else moves it. --distance cannot do this job on its own: it is
+    # supplied BEFORE the run, so it can only ever be compared against a
+    # different run's odometry than the one it was measured from. Used as
+    # originally documented it meant driving twice and comparing mismatched
+    # runs. It is still accepted, for a rig where the distance is known in
+    # advance, but asking afterwards is the only order that describes THIS run.
+    local measured="${DISTANCE:-}"
+    if [ -z "$measured" ]; then
+        echo
+        echo "  Measure the distance travelled now, from the mark to the same"
+        echo "  fixed point on the chassis."
+        printf '  Distance in metres (or press enter to skip): '
+        read -r measured
+    fi
+
+    python3 - "$x0" "$x1" "$t0" "$t1" "$measured" <<'PY'
 import sys
 x0, x1, t0, t1 = (float(a) for a in sys.argv[1:5])
-measured = sys.argv[5]
+measured = sys.argv[5].strip()
 d, dt = x1 - x0, t1 - t0
 print(f"  /odom says: {d:.4f} m in {dt:.2f} s  ->  {d/dt:.4f} m/s")
 if measured:
-    m = float(measured)
+    # Typed by hand, so it can be anything at all.
+    try:
+        m = float(measured)
+    except ValueError:
+        print(f"  (could not read '{measured}' as a number; no comparison made)")
+        raise SystemExit(0)
+    if m <= 0:
+        print("  (a distance must be positive; no comparison made)")
+        raise SystemExit(0)
     err = (d - m) / m * 100
     print(f"  tape says : {m:.4f} m")
     print(f"  error     : {err:+.2f} %")
@@ -1190,8 +1217,8 @@ if measured:
         print("     Note the SIGN: odom long means our radius is too big.")
 else:
     print()
-    print("  Now measure the ACTUAL distance with a tape, then re-run with:")
-    print("      ./bridge_hardware_test.sh floor --distance <metres>")
+    print("  No tape figure given, so this run says only that the robot drove and")
+    print("  what /odom made of it. The comparison IS the stage.")
 PY
 
     echo
