@@ -1271,7 +1271,20 @@ PY
 
     echo
     echo "--- overruns and faults during the run ---"
-    grep -icE "overrun" /tmp/stack.log | xargs -I{} echo "  overruns: {}"
+    # ⚠️ NOT a bare count of lines matching "overrun". controller_manager
+    # prints "Overruns handling is : enabled" at start-up on every run, so a
+    # count matched that banner and reported 1 overrun on a clean run -- the
+    # check said the loop missed a deadline when it had not. Exclude the
+    # banner, and show what matched rather than only how many, because the
+    # timing in an overrun line is the whole value of seeing it.
+    local _ovr
+    _ovr="$(grep -iE "overrun" /tmp/stack.log | grep -ivE "Overruns handling is")"
+    if [ -z "$_ovr" ]; then
+        echo "  overruns: 0"
+    else
+        echo "  overruns: $(printf '%s\n' "$_ovr" | wc -l | tr -d ' ')"
+        printf '%s\n' "$_ovr" | tail -5 | sed 's/^/    /'
+    fi
     grep -iE "fault|stale|re-based" /tmp/stack.log | tail -5
 }
 
