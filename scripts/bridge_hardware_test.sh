@@ -408,6 +408,60 @@ ros2_q() { timeout "${1:-10}" "${@:2}" 2>/dev/null; }
 # Publish a velocity command at 20 Hz in the background. diff_drive_controller
 # on Jazzy takes TwistStamped by default; fall back to Twist if this build does
 # not.
+# Largest |wheel velocity| the controller reports. Prints a number, or returns
+# non-zero having printed nothing.
+#
+# ⚠️ IT MUST NOT CONFUSE "STOPPED" WITH "COULD NOT TELL". `ros2 topic echo
+# --field velocity` prints a Python array repr -- `array('d', [0.0, 0.0])` --
+# not one value per line. A line-anchored match finds nothing in that, and the
+# first version of this function then reported 0.0000 from an empty parse, which
+# is indistinguishable from genuinely stationary wheels. Every motion leg would
+# have concluded the robot never moved and skipped itself, which is the same
+# failure as a stop() that cannot fail: a reading with no way to express doubt.
+wheel_speed() {
+    ros2_q 5 ros2 topic echo /joint_states --once --field velocity \
+      | python3 -c 'import re, sys
+t = sys.stdin.read()
+v = [abs(float(x)) for x in re.findall(r"[-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?", t)]
+if not v:
+    sys.exit(1)
+print("%.4f" % max(v))'
+}
+
+# Block until the wheels are actually turning. Returns non-zero if they never do.
+#
+# ⚠️ WITHOUT THIS A TIMED LEG IS NOT THE LENGTH IT CLAIMS. `ros2 topic pub`
+# takes about 1.4 s to come up, and start_driving used to return the instant it
+# was backgrounded, so the `sleep N` that followed was counting while the robot
+# stood still. Measured on the first hardware spin: the 4 s forward leg
+# delivered commands for 2.6 s, and the 3 s turn leg was killed before it
+# delivered ANY -- the turn simply never happened, and the log showed no third
+# command timeout because no command ever arrived. It also skewed the reading
+# that mattered: 7.395 rad looked like 62% of the commanded speed over 4 s, and
+# is 95% of it over the 2.6 s the wheels were actually being driven.
+#
+# ⚠️ This matters most in `floor`, where the dead time sits inside the window the
+# speed is computed from, so it under-reports m/s without anything looking wrong.
+wait_for_motion() {
+    local limit="${1:-10}" t0 v readings=0
+    t0=$(date +%s)
+    while :; do
+        if v="$(wheel_speed)"; then
+            readings=$((readings + 1))
+            awk -v v="$v" 'BEGIN { exit !(v > 0.05) }' && return 0
+        fi
+        if [ $(( $(date +%s) - t0 )) -ge "$limit" ]; then
+            if [ "$readings" -eq 0 ]; then
+                echo "  ⚠️ could not read /joint_states at all in ${limit}s — this is"
+                echo "     NOT the same as the wheels being stopped, and says nothing"
+                echo "     about whether the robot moved."
+                return 2
+            fi
+            return 1
+        fi
+    done
+}
+
 start_driving() {
     local lin="$1" ang="$2" topic=/diff_drive_controller/cmd_vel
     local type; type=$(ros2_q 10 ros2 topic type $topic | head -1)
@@ -910,7 +964,13 @@ stage_spin() {
     local before after
     before=$(ros2_q 10 ros2 topic echo /joint_states --once | grep -A2 position | tail -2)
     start_driving 0.15 0.0
-    sleep 4
+    if wait_for_motion 10; then
+        sleep 4                 # 4 s of MOTION, not 4 s of hoping
+    else
+        echo "  ⚠️ the wheels never started turning — no command reached the"
+        echo "     controller, or the controller refused it. Nothing below means"
+        echo "     anything; check /tmp/stack.log before reading on."
+    fi
     stop_driving
     after=$(ros2_q 10 ros2 topic echo /joint_states --once | grep -A2 position | tail -2)
     echo "  wheel angles before: $before"
@@ -930,7 +990,15 @@ stage_spin() {
     echo
     echo "--- turn in place, 3 s ---"
     start_driving 0.0 0.8
-    sleep 3
+    if wait_for_motion 10; then
+        sleep 3
+    else
+        echo "  ⚠️ THE TURN NEVER HAPPENED — the wheels did not move at all."
+        echo "     This leg used to be 3 s long, which was shorter than the time"
+        echo '     ros2 topic pub needs to start, so it was killed before it'
+        echo "     published anything. If you see this now, the cause is"
+        echo "     something else and the log is the place to look."
+    fi
     stop_driving
     echo "  CHECK BY EYE: left wheel backward, right wheel forward (counter-clockwise"
     echo "  seen from above). odom yaw should have increased."
@@ -967,8 +1035,17 @@ stage_floor() {
         echo "  controller is publishing:  ros2 topic hz /diff_drive_controller/odom"
         return 1
     fi
-    t0=$(date +%s.%N)
     start_driving 0.25 0.0
+    if ! wait_for_motion 10; then
+        echo "REFUSED: the wheels never started turning, so there is nothing to"
+        echo "  measure. Check /tmp/stack.log."
+        stop_driving
+        return 1
+    fi
+    # ⚠️ t0 is taken HERE, once the robot is moving — not when the publisher was
+    # launched. Timing from the launch puts the publisher's start-up inside the
+    # window and under-reports m/s by roughly a fifth over an 8 s run.
+    t0=$(date +%s.%N)
     sleep 8
     stop_driving
     x1=$(odom_x) || { echo "  ⚠️ odometry unreadable AFTER the run; distance unknown."; return 1; }
