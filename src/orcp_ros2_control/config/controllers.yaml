@@ -23,16 +23,22 @@ diff_drive_controller:
     left_wheel_names: ["left_wheel_joint"]
     right_wheel_names: ["right_wheel_joint"]
 
-    # ⚠️ Must match kin.* ON THE DEVICE, which is not the same as the pretty
-    # number in the visualisation URDF: the reference simulator reports
-    # kin.wheel_radius=0.049, not 0.050. Using 0.050 here makes every odometry
-    # reading 2% long, silently — the plugin reads kin.counts_per_rev itself,
-    # but diff_drive_controller takes these two from this file and has no way to
-    # check them. Read them off the device before a floor run:
+    # ⚠️ Must match kin.* ON THE DEVICE. diff_drive_controller takes these two
+    # from this file, uses them for odometry, and has no way to notice they
+    # disagree with the hardware — so an error here is invisible except as
+    # odometry that is wrong by exactly that ratio.
+    #
+    # Measured off MC1-2638-00005 (FW 1.20.2). ⚠️ These were 0.049 / 0.175,
+    # copied from the reference simulator, which reports different numbers from
+    # real firmware — 2.0% and 0.9% out.
+    #
+    # The plugin reads kin.wheel_radius and kin.track_width off the device and
+    # refuses to configure when they disagree with the URDF, so this cannot go
+    # wrong silently any more. Read them yourself with:
     #   python3 -c "from orcp import ORCP; r=ORCP('/dev/ttyACM0'); \
     #       print(r.get('kin.wheel_radius'), r.get('kin.track_width'))"
-    wheel_separation: 0.175
-    wheel_radius: 0.049
+    wheel_separation: 0.17655
+    wheel_radius: 0.05
 
     # Position state comes from el/er, so let the controller integrate position
     # rather than velocity — that is the point of adopting the encoder fields.

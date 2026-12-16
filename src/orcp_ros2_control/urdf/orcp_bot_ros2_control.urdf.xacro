@@ -26,12 +26,33 @@
   <!-- How stale telemetry may get before read() reports the link dead. -->
   <xacro:arg name="stream_timeout" default="0.5"/>
 
-  <!-- Geometry matches orcp_bot.urdf and the kin.* defaults on the device. -->
-  <!-- ⚠️ 0.049, not a round 0.050: this is what the reference simulator
-       reports for kin.wheel_radius, and the geometry here has to match the
-       device rather than the visualisation URDF. -->
-  <xacro:property name="wheel_radius" value="0.049"/>
-  <xacro:property name="wheel_separation" value="0.175"/>
+  <!-- ⚠️ THESE MUST MATCH kin.* ON THE DEVICE, and nothing here enforces it.
+       Measured off MC1-2638-00005 (FW 1.20.2): kin.wheel_radius=0.05,
+       kin.track_width=0.17655.
+
+       The previous values (0.049 / 0.175) came from the reference simulator,
+       which reports different numbers from real firmware. That was wrong by
+       2.0% and 0.9% — and silently, because diff_drive_controller uses these
+       for odometry and cannot tell they disagree with the hardware.
+
+       📋 The rclpy node in orcp_ros2 does not have this problem: it reads
+       kin.wheel_radius and kin.track_width off the board at start-up and uses
+       the live values (driver.py:93). Hardcoding them here is a real
+       regression against that, which is why the plugin now reads the same two
+       keys and refuses to configure when they disagree with these. Change one
+       and you will be told, rather than quietly getting wrong odometry. -->
+       ⚠️ Overridable, because a device that ROUNDS its stored config cannot be
+       matched by a literal here. The reference simulator rounds kin.track_width
+       to 3 decimal places, so it reports 0.177 for a board whose real value is
+       0.17655 and the check below fails on representation alone. Point the
+       launch at the value the device actually reports:
+           ros2 launch ... wheel_separation:=0.177
+       Real MC1 firmware formats config as %d.%06d, so this does not arise on
+       hardware; it is the simulator that cannot hold the number. -->
+  <xacro:arg name="wheel_radius" default="0.05"/>
+  <xacro:arg name="wheel_separation" default="0.17655"/>
+  <xacro:property name="wheel_radius" value="$(arg wheel_radius)"/>
+  <xacro:property name="wheel_separation" value="$(arg wheel_separation)"/>
   <xacro:property name="wheel_width" value="0.02"/>
 
   <link name="base_link">
@@ -84,6 +105,18 @@
            reads like a calibration fault. -->
       <param name="left_wheel_joint">left_wheel_joint</param>
       <param name="right_wheel_joint">right_wheel_joint</param>
+      <!-- ⚠️ The plugin does not USE these — diff_drive_controller does, from
+           controllers.yaml. They are passed in so the plugin can check them
+           against kin.wheel_radius and kin.track_width on the device and refuse
+           to start when they disagree, which is the only point in the stack
+           where that comparison is possible at all.
+
+           ⚠️ They must therefore carry the SAME values as controllers.yaml. The
+           two files are checked against the hardware, not against each other,
+           so a disagreement between them shows up as the plugin passing while
+           the controller still scales odometry wrongly. -->
+      <param name="wheel_radius">${wheel_radius}</param>
+      <param name="wheel_separation">${wheel_separation}</param>
     </hardware>
 
     <joint name="left_wheel_joint">

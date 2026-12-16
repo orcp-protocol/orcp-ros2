@@ -308,6 +308,91 @@ hardware_interface::CallbackReturn OrcpSystem::on_configure(
                 counts_per_rev_);
         }
 
+        // ── Wheel geometry: check it, because nothing else can ───────
+        //
+        // ⚠️ This plugin does not USE wheel radius or separation — it converts
+        // counts to radians and hands joint-space values up. diff_drive_controller
+        // does the wheel→body conversion, and it takes those two numbers from
+        // controllers.yaml. It has no connection to the device and therefore no
+        // way to discover they disagree with the hardware.
+        //
+        // That makes a wrong radius the worst class of error available here: it
+        // produces odometry that is plausible, self-consistent, and wrong by
+        // exactly that ratio, with nothing in any log. It has already happened
+        // once in this repo — the values shipped as 0.049/0.175, copied from the
+        // reference simulator, against real firmware reporting 0.05/0.17655.
+        //
+        // 📋 The rclpy node in orcp_ros2 is immune: it reads these two keys off
+        // the board at start-up and uses the live values. A ros2_control
+        // component cannot do that, because the controller owns the conversion —
+        // so the next best thing is to read them anyway and refuse to start when
+        // they disagree with what the URDF declares.
+        const double declared_radius = param_double("wheel_radius", 0.0);
+        const double declared_sep = param_double("wheel_separation", 0.0);
+
+        if (declared_radius > 0.0 || declared_sep > 0.0) {
+            // Tolerance, not equality: these travel through a URDF as decimal
+            // text and come back from the device through ORCP's %d.%06d
+            // formatting, so exact comparison would fail on representation
+            // alone. 0.1% is far tighter than any error that matters and far
+            // looser than any rounding that does not.
+            constexpr double kTol = 0.001;
+            struct Check {
+                const char* label;
+                const char* key;
+                double declared;
+            };
+            const Check checks[] = {
+                {"wheel_radius", "kin.wheel_radius", declared_radius},
+                {"wheel_separation", "kin.track_width", declared_sep},
+            };
+
+            bool mismatch = false;
+            for (const Check& c : checks) {
+                if (c.declared <= 0.0) {
+                    continue;   // not declared; nothing to check against
+                }
+                double actual = 0.0;
+                try {
+                    actual = client_->get(c.key);
+                } catch (const std::exception& exc) {
+                    RCLCPP_WARN(
+                        get_logger(),
+                        "Could not read %s to check %s against the device: %s. Odometry scaling "
+                        "is therefore UNVERIFIED.",
+                        c.key, c.label, exc.what());
+                    continue;
+                }
+                const double err = std::abs(c.declared - actual) / actual;
+                if (actual > 0.0 && err > kTol) {
+                    RCLCPP_FATAL(
+                        get_logger(),
+                        "GEOMETRY MISMATCH: the URDF declares %s=%g but the controller reports "
+                        "%s=%g — %.2f%% out. diff_drive_controller would use the URDF value and "
+                        "produce odometry wrong by that ratio, with nothing to indicate it. "
+                        "Measure the robot, then set BOTH the xacro property and controllers.yaml "
+                        "to the true value; do not assume the device is right either.",
+                        c.label, c.declared, c.key, actual, err * 100.0);
+                    mismatch = true;
+                } else {
+                    RCLCPP_INFO(
+                        get_logger(), "Geometry check: %s=%g matches %s on the device.",
+                        c.label, c.declared, c.key);
+                }
+            }
+
+            if (mismatch) {
+                teardown();
+                return hardware_interface::CallbackReturn::ERROR;
+            }
+        } else {
+            RCLCPP_WARN(
+                get_logger(),
+                "The URDF declares neither wheel_radius nor wheel_separation, so the geometry "
+                "diff_drive_controller uses CANNOT be checked against the device. Odometry "
+                "scaling is unverified; add both parameters to the <ros2_control> block.");
+        }
+
         // ── Push handlers ────────────────────────────────────────────
         client_->on_stream([this](const orcp::StreamData& d) {
             std::lock_guard<std::mutex> lock(frame_mutex_);

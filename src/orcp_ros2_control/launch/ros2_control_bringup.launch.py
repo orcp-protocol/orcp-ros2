@@ -27,6 +27,8 @@ def generate_launch_description():
     preset = LaunchConfiguration("preset")
     counts_per_rev = LaunchConfiguration("counts_per_rev")
     stream_rate = LaunchConfiguration("stream_rate")
+    wheel_radius = LaunchConfiguration("wheel_radius")
+    wheel_separation = LaunchConfiguration("wheel_separation")
     controllers = LaunchConfiguration("controllers")
 
     pkg = FindPackageShare("orcp_ros2_control")
@@ -38,6 +40,8 @@ def generate_launch_description():
         " preset:=", preset,
         " counts_per_rev:=", counts_per_rev,
         " stream_rate:=", stream_rate,
+        " wheel_radius:=", wheel_radius,
+        " wheel_separation:=", wheel_separation,
     ])
 
     # ⚠️ ParameterValue with value_type=str, not the bare Command. Without it
@@ -101,6 +105,26 @@ def generate_launch_description():
             default_value="50",
             description="Telemetry rate in Hz. Keep at or above the "
                         "controller_manager update_rate.",
+        ),
+        # ⚠️ Geometry is passed to the plugin ONLY so it can check it against
+        # kin.wheel_radius and kin.track_width on the device and refuse to start
+        # when they disagree. diff_drive_controller is what actually uses these
+        # numbers, and it reads them from the controllers file — so overriding
+        # them here WITHOUT also overriding that file gets you a plugin that
+        # passes its check while the controller still scales odometry wrongly.
+        DeclareLaunchArgument(
+            "wheel_radius",
+            default_value="0.05",
+            description="Wheel radius in metres. Must match kin.wheel_radius on "
+                        "the device AND the controllers file.",
+        ),
+        DeclareLaunchArgument(
+            "wheel_separation",
+            default_value="0.17655",
+            description="Wheel separation in metres. Must match kin.track_width "
+                        "on the device AND the controllers file. Override for a "
+                        "device that rounds its stored config, such as the "
+                        "reference simulator (0.177).",
         ),
         DeclareLaunchArgument(
             "controllers",
