@@ -462,16 +462,57 @@ wait_for_motion() {
     done
 }
 
-# Both wheel positions in radians, "left right". Prints nothing and returns
-# non-zero when there is no reading, for the same reason wheel_speed does.
+# Wheel positions in radians as "left right", matched BY JOINT NAME. Prints
+# nothing and returns non-zero when there is no reading, like wheel_speed.
+#
+# ⚠️ DO NOT GO BACK TO `--field position` AND TAKING THE FIRST TWO NUMBERS.
+# That is what this did, and it was wrong twice over. joint_state_broadcaster
+# does not promise the array is ordered left-then-right, so the left/right
+# attribution was luck; and on the fourth hardware run the figures it returned
+# (+1.0000 rad on both wheels) contradicted odometry from the same run by a
+# factor of twelve, while odometry and the commanded velocities agreed with each
+# other. +1.0000 cannot even be a real encoder delta: positions are whole counts
+# times 2*pi/counts_per_rev, and no whole number of counts lands on 1.0000.
+#
+# Reading the whole message and matching on the name costs one parse and removes
+# both faults. The raw message is kept so that the next disagreement can be
+# looked at instead of reasoned about.
 wheel_pos() {
-    ros2_q 5 ros2 topic echo /joint_states --once --field position \
-      | python3 -c 'import re, sys
-t = sys.stdin.read()
-v = [float(x) for x in re.findall(r"[-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?", t)]
-if len(v) < 2:
+    local raw
+    raw="$(ros2_q 6 ros2 topic echo /joint_states --once)"
+    [ -n "$raw" ] || return 1
+    { date '+--- %H:%M:%S.%N'; printf '%s\n' "$raw"; } >> /tmp/joint_states_raw.yaml
+    printf '%s\n' "$raw" | python3 -c 'import sys
+
+# Minimal reader for the block sequences ros2 topic echo emits:
+#   name:
+#   - left_wheel_joint
+#   - right_wheel_joint
+#   position:
+#   - 1.0
+def blocks(text):
+    out, key = {}, None
+    for line in text.splitlines():
+        if not line.startswith((" ", "-")) and line.rstrip().endswith(":"):
+            key = line.rstrip()[:-1]
+            out[key] = []
+        elif key and line.startswith("- "):
+            out[key].append(line[2:].strip())
+        elif key and not line.startswith(("-", " ")):
+            key = None
+    return out
+
+b = blocks(sys.stdin.read())
+names, pos = b.get("name", []), b.get("position", [])
+if len(names) != len(pos) or not names:
     sys.exit(1)
-print("%.6f %.6f" % (v[0], v[1]))'
+by = dict(zip(names, pos))
+try:
+    left = float(by["left_wheel_joint"])
+    right = float(by["right_wheel_joint"])
+except (KeyError, ValueError):
+    sys.exit(1)
+print("%.6f %.6f" % (left, right))'
 }
 
 start_driving() {
@@ -1014,6 +1055,8 @@ print("  left/right difference: %.4f rad (%.2f%%) -- two real encoders should"
       % (diff, diff / max(abs(dl), 1e-9) * 100))
 print("  differ a little; identical to every digit would mean one counter, not two")
 FWD
+        echo "  (read by joint name: before [$before] after [$after];"
+        echo "   every raw /joint_states reading is kept in /tmp/joint_states_raw.yaml)"
     else
         echo "  ⚠️ could not read wheel positions; the lines above are all there is."
     fi
