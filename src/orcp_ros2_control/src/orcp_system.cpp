@@ -793,15 +793,35 @@ hardware_interface::return_type OrcpSystem::write(
             "WHEEL commanded: left=%.4f right=%.4f rad/s", left, right);
     }
 
+    // ⚠️ Collect the PREVIOUS cycle's acknowledgement before sending this one.
+    // wheel_async() does not wait for a reply, so a rejection surfaces here one
+    // cycle (20 ms) later instead of as a throw. The alternative was not
+    // "rejections reported immediately" but "deadlines missed every cycle".
+    {
+        std::string err;
+        if (client_->drain_async_replies(&err) > 0) {
+            // The controller rejected the command but the link is intact — most
+            // likely a limit or a state the command is not valid in. Worth
+            // saying loudly, not worth tearing the stack down for.
+            RCLCPP_ERROR_THROTTLE(
+                get_logger(), *get_clock(), 1000, "WHEEL rejected: %s", err.c_str());
+        }
+    }
+
+    // ⚠️ ASYNC, deliberately. The blocking form waits for the acknowledgement,
+    // and that wait cannot fit a control period: at 115200 baud a ~120-character
+    // `! STREAM` frame holds the link for 10.4 ms, so a command issued mid-frame
+    // waits out the remainder before its reply can begin. Measured on hardware
+    // at 50 Hz, write() took 21-23 ms against a 20 ms budget while read was
+    // 40-52 us and update 77-907 us — the entire cost was this one wait. Under a
+    // preset that requires a heartbeat it was worse still, because the heartbeat
+    // blocks for a full round trip every beat while holding the command lock.
+    //
+    // A velocity command is a level, not a delta, so the cost of this trade is
+    // small: a dropped or late reply loses nothing, because the next cycle sends
+    // the current setpoint 20 ms later.
     try {
-        client_->wheel(left, right);
-    } catch (const orcp::CommandError& exc) {
-        // The controller rejected the command but the link is intact — most
-        // likely a limit or a state the command is not valid in. Worth saying
-        // loudly, not worth tearing the stack down for.
-        RCLCPP_ERROR_THROTTLE(
-            get_logger(), *get_clock(), 1000, "WHEEL rejected: %s", exc.what());
-        return hardware_interface::return_type::OK;
+        client_->wheel_async(left, right);
     } catch (const std::exception& exc) {
         RCLCPP_ERROR(get_logger(), "WHEEL failed: %s", exc.what());
         return hardware_interface::return_type::ERROR;

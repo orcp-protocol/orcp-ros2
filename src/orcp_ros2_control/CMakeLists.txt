@@ -33,11 +33,17 @@ find_package(ament_cmake REQUIRED)
 option(ORCP_REQUIRE_CPP
   "Fail the build when orcp-cpp is missing, instead of skipping this package" OFF)
 
-find_package(orcp QUIET)
+# ⚠️ A VERSION, not a bare find_package. write() calls wheel_async(), added in
+# orcp-cpp 0.2.0; against 0.1.0 this package fails with "no member named
+# 'wheel_async'", which names the symptom and not the problem. Asking for the
+# version here turns that into a message that says what to do.
+find_package(orcp 0.2 QUIET)
 
 if(NOT orcp_FOUND)
   set(_orcp_missing_msg
-    "the ORCP C++ client (orcp-cpp) was not found.\n"
+    "the ORCP C++ client (orcp-cpp) 0.2 or newer was not found.\n"
+    "If orcp-cpp IS installed, it is too old: this package needs wheel_async(), "
+    "which arrived in 0.2.0. Rebuild and reinstall it from source.\n"
     "Nothing in this package is built or installed, so the ros2_control hardware "
     "interface will NOT be available. The Python node in src/orcp_ros2 does not "
     "depend on this package and is unaffected.\n"
