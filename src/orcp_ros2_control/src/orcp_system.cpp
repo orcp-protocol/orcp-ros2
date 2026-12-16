@@ -448,6 +448,19 @@ hardware_interface::CallbackReturn OrcpSystem::on_configure(
         stream_started_ = std::chrono::steady_clock::now();
         client_->stream_on(stream_rate_);
         streaming_ = true;
+
+        // ⚠️ PRESET CAN ARM THE DRIVERS BY ITSELF, so configure must put
+        // them back down. MC1's SLOW branch sets state.enabled = true and calls
+        // motor_enable_drivers(true) (App/Src/safety.c), which means
+        // `--preset SLOW` left the board actuating from the moment it was
+        // CONFIGURED -- before any controller was active, before write() had
+        // ever run, and while ros2_control itself considered the component
+        // INACTIVE. Nothing moved, because an untouched board holds a zero
+        // target, but "nothing moved" is not the same as "nothing could".
+        // INACTIVE is supposed to mean configured and not actuating, and
+        // on_activate enables deliberately a moment later, so the disable costs
+        // one command and makes the lifecycle state mean what it says.
+        client_->disable();
     } catch (const std::exception& exc) {
         RCLCPP_FATAL(get_logger(), "Failed to configure %s: %s", port_.c_str(), exc.what());
         teardown();
