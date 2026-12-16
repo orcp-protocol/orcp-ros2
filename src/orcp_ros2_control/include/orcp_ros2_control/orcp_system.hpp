@@ -73,6 +73,16 @@ private:
 
 class OrcpSystem : public hardware_interface::SystemInterface {
 public:
+    // Belt and braces. On an ordinary SIGINT ros2_control_node DOES drive the
+    // component through deactivate and then shutdown, so teardown() has
+    // normally already run by the time this is reached and it returns
+    // immediately. It exists for the paths the lifecycle does not reach — a
+    // component destroyed from INACTIVE, or an exception unwinding out of
+    // controller_manager before a transition completes — because the cost of a
+    // redundant call is nothing and the cost of a missed one is a robot still
+    // being driven.
+    ~OrcpSystem() override;
+
     hardware_interface::CallbackReturn on_init(
         const hardware_interface::HardwareComponentInterfaceParams& params) override;
 

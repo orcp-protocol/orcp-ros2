@@ -533,6 +533,12 @@ hardware_interface::CallbackReturn OrcpSystem::on_deactivate(
     return hardware_interface::CallbackReturn::SUCCESS;
 }
 
+OrcpSystem::~OrcpSystem() {
+    // Idempotent: teardown() returns immediately once client_ has been reset,
+    // so this costs nothing on the paths that did shut down cleanly.
+    teardown();
+}
+
 hardware_interface::CallbackReturn OrcpSystem::on_shutdown(
     const rclcpp_lifecycle::State& /*previous_state*/) {
     teardown();
@@ -542,14 +548,8 @@ hardware_interface::CallbackReturn OrcpSystem::on_shutdown(
 hardware_interface::CallbackReturn OrcpSystem::on_error(
     const rclcpp_lifecycle::State& /*previous_state*/) {
     // Whatever went wrong, the one thing that matters is that the wheels are
-    // not still being driven.
-    if (client_) {
-        try {
-            client_->stop();
-        } catch (const std::exception&) {
-            // Already in the error path; nothing useful left to try.
-        }
-    }
+    // not still being driven — which teardown() now guarantees on every path,
+    // stopping and disabling before it closes the link.
     teardown();
     return hardware_interface::CallbackReturn::SUCCESS;
 }
@@ -564,6 +564,54 @@ void OrcpSystem::teardown() {
     if (!client_) {
         return;
     }
+
+    // ⚠️ PARK THE ROBOT BEFORE CLOSING THE LINK, on every teardown path.
+    //
+    // This used to go straight to stream_off() and close(), which left the
+    // controller ENABLED and holding the last commanded velocity. The board's
+    // own heartbeat watchdog then stopped it — correctly, that is what
+    // hb_required is for — but only after a watchdog interval, and only
+    // because this platform happens to require a heartbeat at all. ORCP makes
+    // the heartbeat a Level 2 feature a controller MAY be configured without,
+    // so a plugin that relies on it to stop the robot is relying on something
+    // the protocol does not promise.
+    //
+    // ⚠️ This covers the paths on_deactivate does not. A component can be shut
+    // down from INACTIVE, torn down after a failed on_configure, or unwound
+    // through on_error, and in none of those has on_deactivate run. On an
+    // ordinary SIGINT the lifecycle does reach deactivate first (verified on
+    // hardware 2026-12-16, which logged "Inactive: motors disabled." and then
+    // this park), so the usual case is simply belt and braces.
+    //
+    // ⚠️ Order matters. The heartbeat is kept alive until AFTER the disable, so
+    // the controller is never sitting enabled with nothing feeding its
+    // watchdog; stopping it first would provoke exactly the fault this is
+    // avoiding. It is stopped before close() because the heartbeat runs on its
+    // own thread and would otherwise be writing to a descriptor we have shut.
+    if (client_->is_connected()) {
+        RCLCPP_INFO(get_logger(), "Parking: STOP then DISABLE before closing the link.");
+        try {
+            client_->stop();
+        } catch (const std::exception& exc) {
+            RCLCPP_WARN(get_logger(), "STOP on teardown failed: %s", exc.what());
+        }
+        try {
+            client_->disable();
+        } catch (const std::exception& exc) {
+            RCLCPP_WARN(get_logger(), "DISABLE on teardown failed: %s", exc.what());
+        }
+        try {
+            client_->stop_heartbeat();
+        } catch (const std::exception&) {
+            // Closing next; a heartbeat that will not stop cleanly changes nothing.
+        }
+        RCLCPP_INFO(get_logger(), "Parked: motors disabled, heartbeat stopped.");
+    } else {
+        RCLCPP_WARN(get_logger(),
+                    "Tearing down with the link already down — the controller was "
+                    "NOT parked from here; its own watchdog is what stops it.");
+    }
+
     try {
         client_->stream_off();
     } catch (const std::exception&) {
