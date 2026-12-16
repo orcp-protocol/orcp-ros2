@@ -1288,10 +1288,51 @@ PY
     grep -iE "fault|stale|re-based" /tmp/stack.log | tail -5
 }
 
+# Print the interesting lines added to the stack log since the last call.
+#
+# ⚠️ Replaces a `timeout 60 tail -f /tmp/stack.log | grep` that blocked the
+# whole stage for a fixed minute whether or not anything happened, and made it
+# impossible to ask the operator to do something and then report what that
+# produced. Tracking a line offset instead attributes each line to the phase it
+# happened in, which is the whole point of watching a fault unfold.
+log_new() {
+    local total
+    # ⚠️ The `< file` redirection is the shell's, not wc's, so redirecting wc's
+    # stderr does not silence a missing log -- test for the file instead. And
+    # `wc -l` pads its count with spaces, which survives into STALL_MARK and
+    # into every message that prints it.
+    [ -f /tmp/stack.log ] || { STALL_MARK=0; return 0; }
+    total="$(wc -l < /tmp/stack.log | tr -d '[:space:]')"
+    total="${total:-0}"
+    STALL_MARK="${STALL_MARK:-0}"
+    if [ "$total" -gt "$STALL_MARK" ]; then
+        sed -n "$((STALL_MARK + 1)),${total}p" /tmp/stack.log \
+          | grep -iE "fault|stall|re-based|enable|error|recover|inactive|active" \
+          | sed 's/^/    /'
+    fi
+    STALL_MARK="$total"
+}
+
 # ============================================================= STAGE: stall ==
 #
 # Plan item 6. This is the one check that only hardware can do: the simulator
 # has no encoder to unplug.
+#
+# ⚠️ THE PLUGIN DOES NOT RECOVER BY ITSELF, and the first version of this stage
+# told the operator that it did -- "plug it back in and the stack will
+# re-ENABLE". It will not. write() refuses to command while a fault is latched
+# and says so in as many words ("Deactivate and activate the component to
+# recover"), so reconnecting the encoder produces nothing at all: no ENABLE, no
+# resync, no re-base. Anyone following those instructions would have watched a
+# silent 60 s window and concluded the re-base was broken, when in fact it had
+# never been asked to run. Not auto-recovering is the right behaviour -- a
+# robot should not re-enable itself after a feedback fault -- so the fix is for
+# the stage to perform the documented recovery rather than for the plugin to
+# stop latching. That cycle is now part of the stage.
+#
+# ⚠️ It also printed `odom x now` at the end with nothing to compare it
+# against, which is the same fault as the old `--distance` flag: the entire
+# check is "did odom step", and a single sample cannot answer it.
 stage_stall() {
     confirm_motion "ENCODER FAULT TEST. The robot drives slowly while you UNPLUG
 │  ONE ENCODER. Keep the wheels OFF THE GROUND for this — the
@@ -1301,42 +1342,204 @@ stage_stall() {
     arm_safety_trap
     launch_stack "${PRESET:-NORMAL}" || return 1
 
+    STALL_MARK=0
+    log_new > /dev/null   # swallow the start-up chatter
+
     echo
-    echo "Driving slowly. Watch the log below."
+    echo "Driving slowly. The wheels must be off the ground."
     start_driving 0.10 0.0
-    sleep 3
+    if wait_for_motion 15; then
+        echo "  wheels turning."
+    else
+        echo "  ⚠️ the wheels never turned, so there is no live encoder series"
+        echo "     to break. Aborting rather than reporting a fault test that"
+        echo "     never had anything to fault."
+        stop_driving
+        return 1
+    fi
+
+    local x_drive
+    x_drive="$(odom_x)" || {
+        echo "  ⚠️ odometry unreadable while driving; the step figure would have"
+        echo "     nothing to anchor to. Aborting."
+        stop_driving
+        return 1
+    }
+    echo "  odom x while driving: $x_drive m"
 
     cat <<'EOF'
 
   ──────────────────────────────────────────────────────────────────
    NOW UNPLUG ONE ENCODER.
 
-   Expect, in order:
+   Expect:
      1. ! FAULT ENCODER_STALL from the controller
-     2. the motors stop — the fault is authoritative (ORCP v1.2 §6.3),
-        they have already stopped before we hear about it
+     2. the motors stop on their own -- the fault is authoritative
+        (ORCP v1.2 §6.3), so they have already stopped before the
+        host hears about it
      3. the plugin reports the fault and refuses further commands
 
-   Then PLUG IT BACK IN and the stack will re-ENABLE. Expect:
-     4. "Encoder origin re-based" in the log
-     5. odom does NOT jump — the travel during the fault is unknown,
-        and reporting none of it is the honest answer
+   Press enter once you have unplugged it.
   ──────────────────────────────────────────────────────────────────
-
 EOF
-    echo "Watching for 60 s (Ctrl-C to stop early)..."
-    timeout 60 tail -f /tmp/stack.log | grep --line-buffered -iE \
-        "fault|stall|re-based|enable|error|recover" || true
+    read -r _
+    sleep 2
 
+    echo "  --- log since the drive started ---"
+    log_new
+    local x_fault
+    x_fault="$(odom_x)" || x_fault=""
+
+    local saw_fault=1
+    if grep -qi 'ENCODER_STALL' /tmp/stack.log; then
+        echo "  ✔ ENCODER_STALL seen."
+        saw_fault=0
+    else
+        echo "  ⚠️ NO ENCODER_STALL IN THE LOG. Either the encoder is still"
+        echo "     connected, or the controller did not fault. Everything below"
+        echo "     then tests the recovery of a fault that never happened, so"
+        echo "     read it as a dry run of the mechanism and not as evidence."
+    fi
+
+    # ⚠️ Stop commanding BEFORE cycling the component. Publishing into a
+    # component that is being deactivated gets the commands dropped and fills
+    # the log with timeouts that look like part of the fault.
     stop_driving
+
+    cat <<'EOF'
+
+  ──────────────────────────────────────────────────────────────────
+   NOW PLUG THE ENCODER BACK IN.
+
+   Nothing will happen on its own -- the plugin latches the fault and
+   waits for a human, which is what it should do. This stage then
+   performs the documented recovery: a deactivate/activate cycle on
+   the `orcp` component, which re-issues ENABLE and arms the re-base.
+
+   Press enter once it is plugged back in.
+  ──────────────────────────────────────────────────────────────────
+EOF
+    read -r _
+
+    local x_before
+    x_before="$(odom_x)" || {
+        echo "  ⚠️ odometry unreadable before the recovery; no step can be"
+        echo "     measured. Aborting."
+        return 1
+    }
+    echo "  odom x before recovery: $x_before m"
+
+    echo "  cycling the orcp component: active -> inactive -> active"
+    ros2_q 30 ros2 control set_hardware_component_state orcp inactive | sed 's/^/    /'
+    sleep 1
+    ros2_q 30 ros2 control set_hardware_component_state orcp active | sed 's/^/    /'
+    sleep 2
+    log_new
+
+    # ⚠️ Deactivating a hardware component takes the controllers claiming its
+    # interfaces down with it, and activating the component again does NOT
+    # bring them back. Left unhandled, the resume drive below would publish
+    # into a deactivated controller and the stage would report "the wheels did
+    # not turn" as though the plugin were at fault.
+    local c
+    for c in joint_state_broadcaster diff_drive_controller; do
+        if ros2_q 15 ros2 control list_controllers | grep -qE "^${c}[[:space:]].*active"; then
+            echo "  $c is still active."
+        else
+            echo "  re-activating $c"
+            ros2_q 30 ros2 control set_controller_state "$c" active | sed 's/^/    /'
+        fi
+    done
+
+    if grep -qi 're-based' /tmp/stack.log; then
+        echo "  ✔ 'Encoder origin re-based' seen."
+    else
+        echo "  ⚠️ no re-base line in the log. Either the component did not"
+        echo "     activate or no resync was armed; the step figure below is"
+        echo "     then not evidence about the re-base either way."
+    fi
+
+    local x_after
+    x_after="$(odom_x)" || {
+        echo "  ⚠️ odometry unreadable after the recovery; no step can be"
+        echo "     measured. Aborting."
+        return 1
+    }
+    echo "  odom x after recovery:  $x_after m"
+
     echo
-    echo "--- what odom did across the fault ---"
-    echo "  odom x now: $(odom_x)"
+    echo "  Resuming the drive, to confirm the stack commands the robot again."
+    start_driving 0.10 0.0
+    if wait_for_motion 15; then
+        echo "  wheels turning again."
+    else
+        echo "  ⚠️ the wheels did NOT turn after the recovery. The fault"
+        echo "     handling stopped the robot and nothing brought it back."
+    fi
+    sleep 3
+    stop_driving
+    local x_end
+    x_end="$(odom_x)" || x_end=""
+
     echo
-    echo "  ⚠️  THE FAILURE TO LOOK FOR is odom stepping by a large amount when"
-    echo "      the encoder is reconnected. That means the plugin integrated"
-    echo "      across the discontinuity instead of re-basing, and it is exactly"
-    echo "      the bug the re-base exists to prevent."
+    echo "--- what odom did across the fault and the recovery ---"
+    python3 - "$x_drive" "$x_fault" "$x_before" "$x_after" "$x_end" <<'PY'
+import sys
+
+
+def num(s):
+    s = s.strip()
+    return float(s) if s else None
+
+
+drive, fault, before, after, end = (num(a) for a in sys.argv[1:6])
+
+
+def shown(v):
+    return "%.4f m" % v if v is not None else "unreadable"
+
+
+# ⚠️ THE ONE DECISIVE NUMBER is after - before. Across that interval the robot
+# is not commanded at all: the fault is latched, the component is deactivated,
+# and it is activated again with its commands zeroed. Any travel reported there
+# is travel that did not happen -- it is the plugin carrying the old count
+# series onto the new one instead of re-basing.
+#
+# 0.05 m is one 2 Hz sample of this stage's own 0.10 m/s drive. A real re-base
+# failure is not a near miss: a disconnected input counts electrical noise, so
+# the phantom travel runs to metres and is orders of magnitude clear of this.
+STEP_LIMIT = 0.05
+
+print("  odom while driving   : %s" % shown(drive))
+print("  odom at the fault    : %s" % shown(fault))
+print("  odom before recovery : %s" % shown(before))
+print("  odom after recovery  : %s" % shown(after))
+print("  odom after resuming  : %s" % shown(end))
+print()
+
+step = abs(after - before)
+print("  STEP ACROSS THE RECOVERY: %.4f m  (limit %.2f m)" % (step, STEP_LIMIT))
+print()
+if step <= STEP_LIMIT:
+    print("  PASS. The motion during the fault is not reported. That is the")
+    print("        honest answer rather than a missing feature -- a")
+    print("        disconnected encoder counts noise, so the travel across the")
+    print("        fault is genuinely unknown and no number would be true.")
+else:
+    print("  ⚠️  FAIL. odom advanced %.4f m while the robot was not commanded" % step)
+    print("      to move and could not have travelled. The plugin integrated")
+    print("      across the discontinuity instead of re-basing: see")
+    print("      arm_resync() and CountUnwrapper::rebase() in orcp_system.cpp.")
+
+if fault is not None and drive is not None:
+    print()
+    print("  travel from the start of the drive to the fault: %+.4f m" % (fault - drive))
+    print("    (short by design -- the fault stops the motors)")
+if end is not None:
+    print("  travel after resuming: %+.4f m" % (end - after))
+    print("    (non-zero is the point: the stack drives the robot again after")
+    print("     a fault and a recovery)")
+PY
 }
 
 case "$STAGE" in
