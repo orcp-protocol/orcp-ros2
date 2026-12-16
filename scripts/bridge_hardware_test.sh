@@ -425,9 +425,27 @@ start_driving() {
 stop_driving() { [ -n "$PUB_PID" ] && kill "$PUB_PID" 2>/dev/null; PUB_PID=""; sleep 1; }
 
 odom_x() {
-    # `--once` waits for a message that may never come; 10 s or nothing.
-    ros2_q 10 ros2 topic echo /diff_drive_controller/odom --once \
-        --field pose.pose.position.x | head -1
+    # Print the NUMBER, or nothing and a non-zero status. Never a notice.
+    #
+    # ⚠️ `ros2 topic echo --field` writes its own remarks to the same stream as
+    # the value — the first spin run on hardware returned the literal string
+    # "A message was lost!!!" where a float was expected. That matters well
+    # beyond a cosmetic blemish: `floor` computes its entire verdict from
+    # x1 - x0, so a notice reaching that arithmetic either crashes the stage or,
+    # if it ever parsed, would be reported as distance travelled.
+    #
+    # `--once` also waits for a message that may never come, hence the 10 s cap
+    # and the retries: odometry can simply be missed once.
+    local out n
+    for _ in 1 2 3; do
+        out="$(ros2_q 10 ros2 topic echo /diff_drive_controller/odom --once \
+                  --field pose.pose.position.x)"
+        n="$(printf '%s\n' "$out" \
+             | grep -oE '^-?[0-9]+\.?[0-9]*([eE][-+]?[0-9]+)?$' | head -1)"
+        if [ -n "$n" ]; then printf '%s' "$n"; return 0; fi
+        sleep 0.5
+    done
+    return 1
 }
 
 # ============================================================== STAGE: scan ==
@@ -901,7 +919,8 @@ stage_spin() {
     echo "  CHECK BY EYE:"
     echo "    · both wheels turned FORWARD (the robot would have gone forward)"
     echo "    · both angles INCREASED"
-    echo "    · odom x increased: $(odom_x)"
+    local ox; ox="$(odom_x)" || ox="UNAVAILABLE"
+    echo "    · odom x increased: $ox"
     echo
     echo "  ⚠️  If a wheel turns backwards, or one angle decreases, the sign"
     echo "      convention is wrong on that side — fix it on the DEVICE"
@@ -939,11 +958,21 @@ stage_floor() {
 
     echo
     local x0 x1 t0 t1
-    x0=$(odom_x); t0=$(date +%s.%N)
+    # ⚠️ Prove odometry is readable BEFORE driving. Without this the robot makes
+    # its 2 m run and only then finds it has nothing to compare, which wastes the
+    # one part of this test that needs a tape measure and a clear floor.
+    if ! x0=$(odom_x); then
+        echo "REFUSED: cannot read /diff_drive_controller/odom — nothing to"
+        echo "  measure against, so the run would tell you nothing. Check the"
+        echo "  controller is publishing:  ros2 topic hz /diff_drive_controller/odom"
+        return 1
+    fi
+    t0=$(date +%s.%N)
     start_driving 0.25 0.0
     sleep 8
     stop_driving
-    x1=$(odom_x); t1=$(date +%s.%N)
+    x1=$(odom_x) || { echo "  ⚠️ odometry unreadable AFTER the run; distance unknown."; return 1; }
+    t1=$(date +%s.%N)
 
     python3 - "$x0" "$x1" "$t0" "$t1" "${DISTANCE:-}" <<'PY'
 import sys
