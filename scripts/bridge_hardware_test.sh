@@ -1392,26 +1392,92 @@ stage_stall() {
         host hears about it
      3. the plugin reports the fault and refuses further commands
 
-   Press enter once you have unplugged it.
+   No key press needed -- the robot keeps driving and this watches
+   the wheel positions until one side stops counting.
   ──────────────────────────────────────────────────────────────────
 EOF
-    read -r _
-    sleep 2
+
+    # ⚠️ THE PRESS WAS THE BUG. The stage used to ask the operator to press
+    # enter after unplugging and then stopped driving about 3.5 s later (a
+    # sleep plus an odom_x round trip). Nothing tied the press to the physical
+    # act: unplug a moment after pressing and the window of "driving with a
+    # dead encoder" shrinks towards zero, the target falls to 0 as soon as the
+    # publisher dies, |target| > motor.stall_vel stops holding, and the
+    # debounce in App/Src/safety.c resets without ever reaching
+    # motor.stall_ms. The board then never faults and the stage reports "no
+    # ENCODER_STALL" as though the firmware were the problem.
+    #
+    # Proven over plain ORCP on 2026-12-16: driven continuously, the board
+    # faults 0.5 s after the disconnect -- dead on motor.stall_ms -- and sets
+    # encstall_r=1. The detector is sound. What this stage has to guarantee is
+    # only that the robot is STILL BEING COMMANDED when the encoder goes, so it
+    # keeps driving and watches the counts rather than asking, which takes the
+    # operator out of the timing altogether.
+    local saw_fault=1 saw_freeze=1 x_fault=""
+    local wp p_l p_r l0="" r0="" d_l d_r still_l=0 still_r=0 i
+    wp="$(wheel_pos)" && { l0="${wp%% *}"; r0="${wp##* }"; }
+    echo "  watching the wheel positions (up to 30 s, no press needed)..."
+    for i in $(seq 1 30); do
+        sleep 1
+        if grep -qi 'ENCODER_STALL' /tmp/stack.log; then
+            echo "  ✔ ENCODER_STALL seen after ~${i}s."
+            saw_fault=0
+            break
+        fi
+        wp="$(wheel_pos)" || continue
+        p_l="${wp%% *}"; p_r="${wp##* }"
+        if [ -n "$l0" ]; then
+            d_l="$(awk -v a="$p_l" -v b="$l0" 'BEGIN{d=a-b; print (d<0?-d:d)}')"
+            d_r="$(awk -v a="$p_r" -v b="$r0" 'BEGIN{d=a-b; print (d<0?-d:d)}')"
+            # 0.02 rad is ~7 counts at 2249/rev: well below any real rotation,
+            # well above the quantisation of a position that is a whole
+            # number of counts.
+            if awk -v d="$d_l" 'BEGIN{exit !(d < 0.02)}'; then
+                still_l=$((still_l + 1))
+            else
+                still_l=0
+            fi
+            if awk -v d="$d_r" 'BEGIN{exit !(d < 0.02)}'; then
+                still_r=$((still_r + 1))
+            else
+                still_r=0
+            fi
+            # Announced once: the condition holds for every sample until the
+            # fault arrives, and a line a second buries the log it is in.
+            if [ "$saw_freeze" -ne 0 ]; then
+                if [ "$still_l" -ge 2 ] && [ "$still_r" -eq 0 ]; then
+                    echo "  ✔ LEFT wheel position has stopped advancing while the"
+                    echo "    right keeps going -- the disconnection has landed."
+                    echo "    Waiting for ENCODER_STALL; the robot is still driven."
+                    saw_freeze=0
+                elif [ "$still_r" -ge 2 ] && [ "$still_l" -eq 0 ]; then
+                    echo "  ✔ RIGHT wheel position has stopped advancing while the"
+                    echo "    left keeps going -- the disconnection has landed."
+                    echo "    Waiting for ENCODER_STALL; the robot is still driven."
+                    saw_freeze=0
+                fi
+            fi
+        fi
+        l0="$p_l"; r0="$p_r"
+    done
 
     echo "  --- log since the drive started ---"
     log_new
-    local x_fault
     x_fault="$(odom_x)" || x_fault=""
 
-    local saw_fault=1
-    if grep -qi 'ENCODER_STALL' /tmp/stack.log; then
-        echo "  ✔ ENCODER_STALL seen."
-        saw_fault=0
-    else
-        echo "  ⚠️ NO ENCODER_STALL IN THE LOG. Either the encoder is still"
-        echo "     connected, or the controller did not fault. Everything below"
-        echo "     then tests the recovery of a fault that never happened, so"
-        echo "     read it as a dry run of the mechanism and not as evidence."
+    if [ "$saw_fault" -ne 0 ]; then
+        if [ "$saw_freeze" -eq 0 ]; then
+            echo "  ⚠️ A WHEEL FROZE AND NO ENCODER_STALL FOLLOWED, with the"
+            echo "     robot commanded throughout. The board faults within"
+            echo "     500 ms of the same disconnection over plain ORCP, so"
+            echo "     this is a finding about the stack above it rather than"
+            echo "     the firmware. Keep /tmp/stack.log."
+        else
+            echo "  ⚠️ NO FAULT AND NO FROZEN WHEEL in 30 s, so no encoder was"
+            echo "     disconnected and the board was never given a stall to"
+            echo "     detect. What follows is a dry run of the recovery"
+            echo "     mechanism, not evidence about it."
+        fi
     fi
 
     # ⚠️ Stop commanding BEFORE cycling the component. Publishing into a
@@ -1428,6 +1494,9 @@ EOF
    waits for a human, which is what it should do. This stage then
    performs the documented recovery: a deactivate/activate cycle on
    the `orcp` component, which re-issues ENABLE and arms the re-base.
+
+   This is the only press in the stage, and it is safe to be late:
+   the robot is already stopped and nothing is being timed.
 
    Press enter once it is plugged back in.
   ──────────────────────────────────────────────────────────────────
