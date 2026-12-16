@@ -454,8 +454,78 @@ PY
 # No ROS at all. This stage exists to separate "the bridge is broken" from "the
 # ROS stack is broken", which are otherwise very hard to tell apart — the
 # symptom of both is a hardware component that will not configure.
+# ⚠️ Is anything ELSE already talking to the board?
+#
+# A tty does not refuse a second opener. Two clients therefore share one board
+# happily and silently, each eating the other's replies, and the symptom is
+# commands timing out at random while a bare PING sometimes works — which reads
+# like a flaky link or bad firmware, not like a second client.
+#
+# This is not hypothetical. On the ROSCon demo Pi, mc1-demo.service runs the
+# rclpy node at boot with Restart=always; fixing the udev rule so /dev/mc1
+# existed was enough to bring it to life, and it took the board. Everything
+# after that looked like an intermittent USB fault.
+check_port_free() {
+    case "$PORT" in socket://*) return 0 ;; esac   # only a tty has this problem
+    local dev; dev="$(readlink -f "$PORT" 2>/dev/null || echo "$PORT")"
+    local holders=""
+
+    # /proc, not fuser or lsof: both want root for other users' processes,
+    # whereas a process of our OWN user is visible here with no privileges —
+    # and that is exactly the case that matters, since the demo service runs as
+    # the same user we are.
+    for fd in /proc/[0-9]*/fd/*; do
+        [ -L "$fd" ] || continue
+        if [ "$(readlink -f "$fd" 2>/dev/null)" = "$dev" ]; then
+            local pid="${fd#/proc/}"; pid="${pid%%/*}"
+            [ "$pid" = "$$" ] && continue
+            holders="$holders $pid"
+        fi
+    done
+
+    if [ -n "$holders" ]; then
+        echo "REFUSED: something else already has $dev open."
+        echo
+        for pid in $holders; do
+            echo "    pid $pid: $(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | cut -c1-90)"
+        done
+        echo
+        echo "  Two clients on one tty eat each other's replies. Stop the other"
+        echo "  one first. If it is the demo stack:"
+        echo "      sudo systemctl stop mc1-demo.service     # Restart=always,"
+        echo "                                               # so kill will not do"
+        echo "  It is 'enabled', so it returns on the next boot by itself."
+        return 1
+    fi
+
+    # Even with the port free, the board may still be mid-stream from an earlier
+    # client that died without STREAM OFF. Say so rather than let it look like a
+    # protocol fault.
+    local noise
+    noise=$(timeout 3 python3 - "$dev" <<'PY' 2>/dev/null
+import serial, sys, time
+s = serial.Serial(sys.argv[1], 115200, timeout=0.5)
+time.sleep(0.4)
+n = len(s.read(4000))
+s.close()
+print(n)
+PY
+)
+    if [ -n "$noise" ] && [ "$noise" -gt 200 ]; then
+        echo "  note: $noise unsolicited bytes in 0.4 s — the board is still"
+        echo "        streaming from an earlier client. Harmless; the client"
+        echo "        below sends STREAM OFF. Mentioned so it is not mistaken"
+        echo "        for a fault."
+    fi
+    return 0
+}
+
 stage_link() {
     echo "############ LINK: $PORT ############"
+    echo
+    echo "### 0. Is the board free?"
+    check_port_free || return 1
+    echo "  nothing else holds it."
     echo
     echo "### 1. Is anything listening?"
     python3 - "$PORT" <<'PY' || exit 1
@@ -570,8 +640,11 @@ def grab(text, pattern):
 ours = {
     "controllers.yaml wheel_radius":     grab(yaml,  r"wheel_radius:\s*([\d.]+)"),
     "controllers.yaml wheel_separation": grab(yaml,  r"wheel_separation:\s*([\d.]+)"),
-    "xacro wheel_radius":                grab(xacro, r'name="wheel_radius"\s+value="([\d.]+)"'),
-    "xacro wheel_separation":            grab(xacro, r'name="wheel_separation"\s+value="([\d.]+)"'),
+    # ⚠️ The xacro:arg DEFAULT, not the xacro:property value. The property now
+    # reads "$(arg wheel_radius)", so a regex looking for a number in it finds
+    # nothing and the check reports "could not parse" rather than a mismatch.
+    "xacro wheel_radius":                grab(xacro, r'name="wheel_radius"\s+default="([\d.]+)"'),
+    "xacro wheel_separation":            grab(xacro, r'name="wheel_separation"\s+default="([\d.]+)"'),
 }
 expect = {"wheel_radius": dev["wheel_radius"], "wheel_separation": dev["track_width"]}
 
@@ -632,18 +705,37 @@ from orcp import ORCP
 r = ORCP(sys.argv[1], timeout=3.0)
 
 # Zero velocity, and the motors are not enabled: this cannot move anything.
+failures = 0
 def once():
+    """One round trip in ms, or None if it did not complete.
+
+    ⚠️ The fallback is wrapped too. The first version let a failing ping()
+    propagate, so one timeout aborted the whole stage with a traceback instead
+    of reporting a slow or busy link.
+    """
+    global failures
     t0 = time.perf_counter()
     try:
         r.wheel(0.0, 0.0)
     except Exception:
-        r.ping()
+        try:
+            r.ping()
+        except Exception:
+            failures += 1
+            return None
     return (time.perf_counter() - t0) * 1000.0
 
 for _ in range(20):          # warm the link up before measuring
     once()
-samples = sorted(once() for _ in range(300))
+samples = sorted(x for x in (once() for _ in range(300)) if x is not None)
 r.close()
+
+if not samples:
+    print("  FAIL: no round trip completed. The link is unusable for a control")
+    print("        loop; check that nothing else holds the board.")
+    sys.exit(1)
+if failures:
+    print(f"  ⚠️  {failures} of 320 round trips did not complete at all.")
 
 def pct(p): return samples[min(int(len(samples) * p), len(samples) - 1)]
 med, p95, p99, mx = statistics.median(samples), pct(0.95), pct(0.99), samples[-1]
@@ -675,6 +767,7 @@ PY
 # ============================================================= STAGE: stack ==
 stage_stack() {
     echo "############ STACK (no motion) ############"
+    check_port_free || return 1
     arm_safety_trap
     launch_stack "${PRESET:-NORMAL}" || return 1
 
@@ -707,6 +800,7 @@ stage_spin() {
     confirm_motion "WHEELS OFF THE GROUND. Put the robot on a block or box so
 │  both wheels spin freely. It will drive forward, then turn."
     echo "############ SPIN (wheels off the ground) ############"
+    check_port_free || return 1
     arm_safety_trap
     # SLOW by default: duty limit 0.3, so the first motion on real hardware is
     # gentle. It also reports hb_required=0, so this stage does NOT exercise the
@@ -755,6 +849,7 @@ stage_floor() {
 │  under a FIXED point on the chassis. The robot drives straight at
 │  0.25 m/s for 8 s, roughly 2 m."
     echo "############ FLOOR RUN ############"
+    check_port_free || return 1
     arm_safety_trap
     # NORMAL here, deliberately: it is the preset that declares hb_required=1,
     # so this is the stage that proves the plugin's heartbeat keeps a
@@ -812,6 +907,7 @@ stage_stall() {
 │  ONE ENCODER. Keep the wheels OFF THE GROUND for this — the
 │  robot's behaviour during the fault is the thing under test."
     echo "############ ENCODER STALL ############"
+    check_port_free || return 1
     arm_safety_trap
     launch_stack "${PRESET:-NORMAL}" || return 1
 
