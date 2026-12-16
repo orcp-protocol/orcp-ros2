@@ -1333,6 +1333,19 @@ log_new() {
 # ⚠️ It also printed `odom x now` at the end with nothing to compare it
 # against, which is the same fault as the old `--distance` flag: the entire
 # check is "did odom step", and a single sample cannot answer it.
+#
+# The recovery cycle was proven against the real board on 2026-12-16, with no
+# commands published and no encoder unplugged, to confirm the stage drives the
+# mechanism it means to before anyone is asked to unplug anything:
+#
+#     set orcp inactive  -> "Inactive: motors disabled."
+#     set orcp active    -> "Active: wheels commanded by velocity."
+#                           "Encoder origin re-based; the motion across the
+#                            discontinuity is not reported."
+#
+# So the re-base genuinely fires on the activate, and what the hardware run
+# adds is the only part a bench cannot fake: whether it fires onto the RIGHT
+# origin when the counts either side are from a broken encoder.
 stage_stall() {
     confirm_motion "ENCODER FAULT TEST. The robot drives slowly while you UNPLUG
 │  ONE ENCODER. Keep the wheels OFF THE GROUND for this — the
@@ -1436,11 +1449,16 @@ EOF
     sleep 2
     log_new
 
-    # ⚠️ Deactivating a hardware component takes the controllers claiming its
-    # interfaces down with it, and activating the component again does NOT
-    # bring them back. Left unhandled, the resume drive below would publish
-    # into a deactivated controller and the stage would report "the wheels did
-    # not turn" as though the plugin were at fault.
+    # Jazzy leaves the controllers alone across a hardware-component cycle.
+    # Measured on hardware 2026-12-16: both stayed `active` and their command
+    # interfaces stayed `[claimed]` right through active -> inactive -> active,
+    # so this loop is normally a no-op and says so.
+    #
+    # ⚠️ It is kept because the failure it guards against is silent and
+    # points the wrong way: if a controller ever did drop out, the resume drive
+    # below would publish into a dead controller and the stage would report
+    # "the wheels did not turn" as though the plugin had failed to recover.
+    # Two service calls against an afternoon of hunting the wrong component.
     local c
     for c in joint_state_broadcaster diff_drive_controller; do
         if ros2_q 15 ros2 control list_controllers | grep -qE "^${c}[[:space:]].*active"; then
