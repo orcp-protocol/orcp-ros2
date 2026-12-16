@@ -683,10 +683,29 @@ print(f"  {len(frames)} frames in 2 s ({len(frames)/2.0:.1f} Hz)")
 if not frames:
     print("  FAIL: the controller streamed nothing."); sys.exit(1)
 f = frames[-1]
-if f.el is None or f.er is None:
+
+# ⚠️ Read el/er defensively, from either place they can live.
+#
+# orcp-python only grew typed el/er fields in 0.3.x. The version on PyPI, and
+# therefore the one most hosts have, is older and keeps unrecognised keys in
+# .extra instead — so f.el raises AttributeError rather than returning None.
+# The plugin itself is unaffected (it uses orcp-cpp), but this check has to work
+# against the client people actually have installed.
+def count(side):
+    v = getattr(f, side, None)
+    if v is None:
+        v = f.extra.get(side)
+    return int(v) if v is not None else None
+
+el, er = count("el"), count("er")
+if el is None or er is None:
     print("  FAIL: no el/er in the stream. Wheel position is not available.")
+    print("        A controller with kin.counts_per_rev>0 should emit both"
+          " (ORCP v1.2 §4).")
     sys.exit(1)
-print(f"  el={f.el}  er={f.er}")
+print(f"  el={el}  er={er}"
+      f"{'  (read from .extra; orcp-python <0.3 has no typed fields)' if getattr(f, 'el', None) is None else ''}")
+f = type("F", (), {"el": el, "er": er})()
 WRAP = 2**31
 near = max(abs(f.el), abs(f.er)) / WRAP * 100
 print(f"  {near:.1f}% of the way to a 32-bit wrap at the current origin.")
