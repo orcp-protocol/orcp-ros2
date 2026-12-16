@@ -462,6 +462,18 @@ wait_for_motion() {
     done
 }
 
+# Both wheel positions in radians, "left right". Prints nothing and returns
+# non-zero when there is no reading, for the same reason wheel_speed does.
+wheel_pos() {
+    ros2_q 5 ros2 topic echo /joint_states --once --field position \
+      | python3 -c 'import re, sys
+t = sys.stdin.read()
+v = [float(x) for x in re.findall(r"[-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?", t)]
+if len(v) < 2:
+    sys.exit(1)
+print("%.6f %.6f" % (v[0], v[1]))'
+}
+
 start_driving() {
     local lin="$1" ang="$2" topic=/diff_drive_controller/cmd_vel
     local type; type=$(ros2_q 10 ros2 topic type $topic | head -1)
@@ -961,20 +973,51 @@ stage_spin() {
 
     echo
     echo "--- forward, 4 s ---"
-    local before after
-    before=$(ros2_q 10 ros2 topic echo /joint_states --once | grep -A2 position | tail -2)
+    local before after tm ts
+    before="$(wheel_pos)" || before=""
     start_driving 0.15 0.0
     if wait_for_motion 10; then
-        sleep 4                 # 4 s of MOTION, not 4 s of hoping
+        tm=$(date +%s.%N)
+        sleep 4
     else
         echo "  ⚠️ the wheels never started turning — no command reached the"
         echo "     controller, or the controller refused it. Nothing below means"
         echo "     anything; check /tmp/stack.log before reading on."
+        tm=""
     fi
     stop_driving
+    ts=$(date +%s.%N)
+    after="$(wheel_pos)" || after=""
+
+    # ⚠️ JUDGE THE SPEED, NOT THE DISTANCE. How long the leg actually ran has
+    # been wrong twice -- `ros2 topic pub` start-up latency sits between the
+    # command to drive and the first command delivered, and waiting for motion
+    # did not remove all of it. Dividing the travel by the window the wheels were
+    # genuinely driven gives a figure that holds whatever the leg's length turned
+    # out to be, and it is the figure that says whether the controller tracks.
+    if [ -n "$before" ] && [ -n "$after" ] && [ -n "$tm" ]; then
+        python3 - "$before" "$after" "$tm" "$ts" 0.15 <<'FWD'
+import sys
+bl, br = (float(x) for x in sys.argv[1].split())
+al, ar = (float(x) for x in sys.argv[2].split())
+tm, ts, lin = float(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5])
+dt = ts - tm
+dl, dr = al - bl, ar - br
+target = lin / 0.05                      # rad/s at the wheel, r = 0.05 m
+print("  left  turned %+.4f rad, right turned %+.4f rad" % (dl, dr))
+print("  driven for %.2f s (measured; the nominal leg is 4 s + a 1 s stop)" % dt)
+if dt > 0.2:
+    print("  achieved %.3f / %.3f rad/s against %.3f commanded  ->  %.0f%% / %.0f%%"
+          % (dl / dt, dr / dt, target, dl / dt / target * 100, dr / dt / target * 100))
+diff = abs(dl - dr)
+print("  left/right difference: %.4f rad (%.2f%%) -- two real encoders should"
+      % (diff, diff / max(abs(dl), 1e-9) * 100))
+print("  differ a little; identical to every digit would mean one counter, not two")
+FWD
+    else
+        echo "  ⚠️ could not read wheel positions; the lines above are all there is."
+    fi
     after=$(ros2_q 10 ros2 topic echo /joint_states --once | grep -A2 position | tail -2)
-    echo "  wheel angles before: $before"
-    echo "  wheel angles after : $after"
     echo
     echo "  CHECK BY EYE:"
     echo "    · both wheels turned FORWARD (the robot would have gone forward)"
@@ -989,6 +1032,8 @@ stage_spin() {
 
     echo
     echo "--- turn in place, 3 s ---"
+    local tb ta
+    tb="$(wheel_pos)" || tb=""
     start_driving 0.0 0.8
     if wait_for_motion 10; then
         sleep 3
@@ -1000,8 +1045,33 @@ stage_spin() {
         echo "     something else and the log is the place to look."
     fi
     stop_driving
-    echo "  CHECK BY EYE: left wheel backward, right wheel forward (counter-clockwise"
-    echo "  seen from above). odom yaw should have increased."
+    ta="$(wheel_pos)" || ta=""
+    # ⚠️ The turn is the leg that can prove el and er are two counters rather
+    # than one value reported twice, because it drives the sides in OPPOSITE
+    # directions. Leaving it to the eye alone cost a whole run: the leg silently
+    # never happened and nothing in the output said so.
+    if [ -n "$tb" ] && [ -n "$ta" ]; then
+        python3 - "$tb" "$ta" <<'TURN'
+import sys
+bl, br = (float(x) for x in sys.argv[1].split())
+al, ar = (float(x) for x in sys.argv[2].split())
+dl, dr = al - bl, ar - br
+print("  left turned %+.4f rad, right turned %+.4f rad" % (dl, dr))
+if abs(dl) < 0.05 and abs(dr) < 0.05:
+    print("  ⚠️ NEITHER WHEEL MOVED -- the turn did not happen.")
+elif dl < 0 < dr:
+    print("  OK: left backward, right forward -- counter-clockwise, as commanded.")
+elif dr < 0 < dl:
+    print("  ⚠️ REVERSED: left forward, right backward. The robot turned the")
+    print("     WRONG WAY. Fix kin.invert_left / kin.invert_right ON THE DEVICE,")
+    print("     so the Python node and this stack agree.")
+else:
+    print("  ⚠️ BOTH SIDES WENT THE SAME WAY on a turn-in-place command.")
+    print("     Either one side is not being driven, or el and er are not")
+    print("     independent after all.")
+TURN
+    fi
+    echo "  (counter-clockwise seen from above; odom yaw should have increased)"
 
     echo
     echo "--- plugin log ---"
