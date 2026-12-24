@@ -33,7 +33,28 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ros-jazzy-xacro \
         build-essential \
         cmake \
+        git \
     && rm -rf /var/lib/apt/lists/*
+
+# orcp-cpp, the C++ client the hardware interface links against.
+#
+# Public since 2026-12-18, so the image builds it itself and a user needs only
+# this repo. Before that it had to be mounted from a sibling checkout, which is
+# why scripts/install_orcp_cpp.sh still exists — it is the path for working on
+# orcp-cpp itself, where you want your edits and not a tag.
+#
+# ⚠️ Pinned to a TAG, not a branch. The plugin's find_package(orcp 0.2) states a
+# floor, not a pin, so an image tracking main would silently change what the
+# plugin was compiled against with nothing in this file changing to say so.
+# Override deliberately with --build-arg ORCP_CPP_REF=<ref>.
+ARG ORCP_CPP_REF=v0.2.0
+RUN git clone --depth 1 --branch "${ORCP_CPP_REF}" \
+        https://github.com/orcp-protocol/orcp-cpp.git /tmp/orcp-cpp \
+    && cmake -S /tmp/orcp-cpp -B /tmp/orcp-cpp-build \
+        -DCMAKE_BUILD_TYPE=Release -DORCP_BUILD_TESTS=OFF \
+    && cmake --build /tmp/orcp-cpp-build -j"$(nproc)" \
+    && cmake --install /tmp/orcp-cpp-build \
+    && rm -rf /tmp/orcp-cpp /tmp/orcp-cpp-build
 
 # Cyclone DDS rather than Jazzy's default Fast DDS. The reason is memory: this
 # image has to come up inside 512 MB on a Pi Zero 2 W, and Cyclone's resident
@@ -66,9 +87,14 @@ RUN pip install --no-cache-dir --break-system-packages "orcp-sim>=0.4.1"
 # Source ROS 2 in every interactive shell.
 RUN echo 'source /opt/ros/jazzy/setup.bash' >> /root/.bashrc
 
-# orcp-cpp, the C++ client the hardware interface links against, is NOT baked
-# into this image: it lives in a sibling repo outside this build context and is
-# not published yet. Mount it and install it at container start:
+# orcp-cpp is installed above, so the workspace builds with this repo alone:
+#
+#   docker run --rm -it -v "$PWD":/work/orcp-ros2 orcp-ros2:jazzy \
+#       bash -lc 'colcon build && source install/setup.bash && \
+#                 ros2 launch orcp_ros2_control demo_sim.launch.py demo:=square'
+#
+# To work ON orcp-cpp rather than against a release, mount your checkout over
+# the installed copy and rebuild it:
 #
 #   docker run --rm -it \
 #       -v "$PWD":/work/orcp-ros2 \
