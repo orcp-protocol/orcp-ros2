@@ -18,13 +18,17 @@ find_package(ament_cmake REQUIRED)
 #
 # ⚠️ Looked up QUIET, and a miss SKIPS this package rather than failing it.
 #
-# orcp-cpp is not a ROS package, is not on rosdep, and is not published, so a
-# plain `git clone` of this workspace cannot satisfy it. With a REQUIRED lookup
-# that turned the workspace's own documented `colcon build` into a non-zero
-# exit for EVERYONE — including people who only want the Python node in
-# src/orcp_ros2, which does not depend on this package at all. The CMake error
-# they got named a missing config file, not a library they have no way to
-# obtain.
+# orcp-cpp is not a ROS package and is not on rosdep, so a plain `git clone` of
+# this workspace plus `colcon build` cannot satisfy it on its own. With a
+# REQUIRED lookup that turned the workspace's own documented `colcon build` into
+# a non-zero exit for EVERYONE — including people who only want the Python node
+# in src/orcp_ros2, which does not depend on this package at all. The CMake
+# error they got named a missing config file, not a library.
+#
+# It IS obtainable now (public since 2026-12-18, and the Dockerfile builds it
+# into the image), so the message below can tell people where to get it. The
+# skip is kept all the same: the Python node still must not be collateral
+# damage from a missing C++ dependency.
 #
 # ⚠️ The cost of skipping is that a missing dependency no longer stops the
 # build, so the warning below is the only thing standing between a user and a
@@ -49,7 +53,8 @@ if(NOT orcp_FOUND)
     "depend on this package and is unaffected.\n"
     "To build this package, install orcp-cpp where find_package(orcp) can see it, "
     "then build again:\n"
-    "    scripts/install_orcp_cpp.sh /path/to/orcp-cpp\n"
+    "    git clone --branch v0.2.0 https://github.com/orcp-protocol/orcp-cpp.git\n"
+    "    scripts/install_orcp_cpp.sh ./orcp-cpp\n"
     "To make a missing orcp-cpp a hard error instead, as CI should: "
     "-DORCP_REQUIRE_CPP=ON")
 
@@ -98,6 +103,18 @@ install(
 install(
   DIRECTORY urdf config launch
   DESTINATION share/${PROJECT_NAME})
+
+# Demo tooling. Installed WITHOUT the .py suffix so it is `ros2 run
+# orcp_ros2_control drive_square`, matching how every other ROS 2 executable is
+# invoked — the suffix is a detail of how it happens to be written.
+#
+# This is Python in an ament_cmake package, which is unusual but deliberate: the
+# demo needs rclpy and nothing else in this package does, so making the package
+# ament_python to suit one script would mean the C++ plugin could not live here.
+install(
+  PROGRAMS scripts/drive_square.py
+  DESTINATION lib/${PROJECT_NAME}
+  RENAME drive_square)
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)

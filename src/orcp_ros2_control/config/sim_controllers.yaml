@@ -1,0 +1,88 @@
+# Controllers for the ORCP ros2_control stack driving the REFERENCE SIMULATOR.
+#
+# This file exists for one reason: the simulator and real MC1 firmware report
+# different wheel geometry, and diff_drive_controller takes its geometry from a
+# file rather than from the device.
+#
+#                      wheel_radius   track_width
+#   orcp-sim --profile mc1    0.05         0.175
+#   MC1 FW 1.20.2             0.05         0.17655
+#
+# The 0.9% difference is small enough to look like nothing and large enough to
+# show up as an odometry error of exactly 0.9% on every turn. Before this file
+# existed the README told you to write it yourself, and overriding only the
+# launch argument satisfied the plugin's geometry check while leaving
+# diff_drive_controller scaling yaw wrongly — a mistake with no symptom but a
+# number slightly out.
+#
+# ⚠️ controllers.yaml IS THE SOURCE OF TRUTH. Everything here is a copy of it
+# except `wheel_separation`, marked below. Change something there and change it
+# here too; the two files have no mechanism to notice they have diverged.
+controller_manager:
+  ros__parameters:
+    # At or below the telemetry rate in the URDF (default 50 Hz). Running the
+    # loop faster than frames arrive does not read anything new; it just reads
+    # the same frame several times.
+    update_rate: 50
+
+    joint_state_broadcaster:
+      type: joint_state_broadcaster/JointStateBroadcaster
+
+    diff_drive_controller:
+      type: diff_drive_controller/DiffDriveController
+
+    # Loaded but NOT activated by the bring-up launch. Claims the same two
+    # velocity command interfaces as diff_drive_controller, so the two can
+    # never be active at once — which is the point of the switching demo in the
+    # README. ros2_control refuses the conflict for you.
+    wheel_velocity_controller:
+      type: velocity_controllers/JointGroupVelocityController
+
+diff_drive_controller:
+  ros__parameters:
+    left_wheel_names: ["left_wheel_joint"]
+    right_wheel_names: ["right_wheel_joint"]
+
+    # ⚠️ THE ONE DELIBERATE DIFFERENCE FROM controllers.yaml.
+    # kin.track_width as the reference simulator reports it. Pass the matching
+    # wheel_separation:=0.175 to the launch as well, or the plugin's own
+    # geometry check fails against the simulator — the check compares the URDF
+    # with the device, and this file is not the URDF.
+    wheel_separation: 0.175
+    wheel_radius: 0.05
+
+    # Position state comes from el/er, so let the controller integrate position
+    # rather than velocity — that is the point of adopting the encoder fields.
+    position_feedback: true
+
+    base_frame_id: base_link
+    odom_frame_id: odom
+    enable_odom_tf: true
+
+    # ⚠️ The controller's own command watchdog. The plugin deliberately does NOT
+    # have a second one: two watchdogs on the same command path race, and the
+    # one that fires first makes the other's timeout meaningless.
+    cmd_vel_timeout: 0.5
+
+    # Conservative for a small indoor robot, and well inside what the SLOW and
+    # NORMAL presets allow.
+    linear.x.max_velocity: 0.6
+    linear.x.min_velocity: -0.6
+    linear.x.max_acceleration: 1.0
+    angular.z.max_velocity: 3.0
+    angular.z.min_velocity: -3.0
+    angular.z.max_acceleration: 3.0
+
+    # Covariances are a guess until a floor run measures them. Left visible
+    # rather than omitted, so nobody mistakes the defaults for measurements.
+    pose_covariance_diagonal: [0.001, 0.001, 0.001, 0.001, 0.001, 0.01]
+    twist_covariance_diagonal: [0.001, 0.001, 0.001, 0.001, 0.001, 0.01]
+
+wheel_velocity_controller:
+  ros__parameters:
+    # Order matters: index 0 of the command array is the left wheel. There is no
+    # kinematics here at all — this controller passes rad/s straight through to
+    # the two velocity command interfaces, which is what makes it useful for
+    # checking a single wheel's direction and scale.
+    joints: ["left_wheel_joint", "right_wheel_joint"]
+    interface_name: velocity

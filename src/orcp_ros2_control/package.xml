@@ -31,6 +31,18 @@
   <exec_depend>joint_state_broadcaster</exec_depend>
   <exec_depend>robot_state_publisher</exec_depend>
 
+  <!-- velocity_controllers supplies JointGroupVelocityController, declared in
+       config/controllers.yaml but not activated by the bring-up launch. It is
+       what makes a per-wheel check a controller switch rather than a relaunch. -->
+  <exec_depend>velocity_controllers</exec_depend>
+
+  <!-- scripts/drive_square.py only. The plugin itself is pure C++ and pulls in
+       none of this; these are here so `ros2 run orcp_ros2_control drive_square`
+       works on a machine that installed the package rather than built it. -->
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
+
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_cmake_gtest</test_depend>
 

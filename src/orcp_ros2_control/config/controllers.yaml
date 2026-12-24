@@ -18,6 +18,14 @@ controller_manager:
     diff_drive_controller:
       type: diff_drive_controller/DiffDriveController
 
+    # Loaded but NOT activated by the bring-up launch. Claims the same two
+    # velocity command interfaces as diff_drive_controller, so the two can never
+    # be active at once — ros2_control refuses the conflict for you. Declared
+    # here so a per-wheel check is a controller switch rather than a relaunch;
+    # see "Driving one wheel at a time" in the README.
+    wheel_velocity_controller:
+      type: velocity_controllers/JointGroupVelocityController
+
 diff_drive_controller:
   ros__parameters:
     left_wheel_names: ["left_wheel_joint"]
@@ -66,3 +74,12 @@ diff_drive_controller:
     # rather than omitted, so nobody mistakes the defaults for measurements.
     pose_covariance_diagonal: [0.001, 0.001, 0.001, 0.001, 0.001, 0.01]
     twist_covariance_diagonal: [0.001, 0.001, 0.001, 0.001, 0.001, 0.01]
+
+wheel_velocity_controller:
+  ros__parameters:
+    # Order matters: index 0 of the command array is the left wheel. There is no
+    # kinematics here at all — this controller passes rad/s straight through to
+    # the two velocity command interfaces, which is what makes it useful for
+    # checking a single wheel's direction and scale.
+    joints: ["left_wheel_joint", "right_wheel_joint"]
+    interface_name: velocity

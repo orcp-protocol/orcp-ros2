@@ -4,6 +4,9 @@ A `ros2_control` hardware interface for ORCP motor controllers, so
 `diff_drive_controller` — and through it Nav2 and the rest of the standard
 control stack — can drive an ORCP device.
 
+**Want to see it work before reading any of this?** Everything below is
+reference material; [the demos](#demos) need no hardware and one command.
+
 ## Which stack to run
 
 This repository now contains **two independent ways** to drive the same
@@ -224,39 +227,47 @@ has nothing to publish. The wheels here are `continuous` with an explicit
 
 ## Building
 
-Needs `orcp-cpp` installed where `find_package(orcp)` can see it. It is a
-sibling repo rather than a package in this workspace: plain CMake, deliberately
-free of any ROS dependency so a non-ROS host can use the same client.
-
-> [!IMPORTANT]
-> **Without it, this package is skipped rather than failed.** `colcon build`
-> finishes cleanly and the Python node in [`orcp_ros2`](../orcp_ros2) builds as
-> normal — but nothing here is built or installed, so the hardware interface is
-> simply not there. The only sign is a warning in the build output, which colcon
-> summarises as `1 package had stderr output`.
->
-> That is deliberate: `orcp-cpp` is not a ROS package, is not on rosdep, and is
-> not published, so a plain clone of this workspace cannot satisfy it, and a hard
-> failure would break the build for people who only want the Python node. In CI,
-> or any time a silent skip would hide a real break, turn it back into an error:
->
-> ```bash
-> colcon build --cmake-args -DORCP_REQUIRE_CPP=ON
-> ```
+Needs [`orcp-cpp`](https://github.com/orcp-protocol/orcp-cpp) installed where
+`find_package(orcp)` can see it. It is a sibling repo rather than a package in
+this workspace: plain CMake, deliberately free of any ROS dependency so a
+non-ROS host can use the same client. **The `Dockerfile` builds it into the
+image**, pinned to a tag, so this repo alone is enough:
 
 ```bash
 docker build -t orcp-ros2:jazzy .
 
-docker run --rm -it \
-    -v "$PWD":/work/orcp-ros2 \
-    -v "$PWD/../orcp-cpp":/work/orcp-cpp \
-    orcp-ros2:jazzy bash
+docker run --rm -it -v "$PWD":/work/orcp-ros2 orcp-ros2:jazzy bash
 
 # inside the container:
-/work/orcp-ros2/scripts/install_orcp_cpp.sh
 cd /work/orcp-ros2 && colcon build --packages-select orcp_ros2_control
 source install/setup.bash
 ```
+
+To work *on* `orcp-cpp` rather than against a release, mount your checkout and
+rebuild it over the installed copy:
+
+```bash
+docker run --rm -it \
+    -v "$PWD":/work/orcp-ros2 \
+    -v "$PWD/../orcp-cpp":/work/orcp-cpp \
+    orcp-ros2:jazzy bash -lc '/work/orcp-ros2/scripts/install_orcp_cpp.sh && colcon build'
+```
+
+> [!IMPORTANT]
+> **Without `orcp-cpp`, this package is skipped rather than failed.** `colcon
+> build` finishes cleanly and the Python node in [`orcp_ros2`](../orcp_ros2)
+> builds as normal — but nothing here is built or installed, so the hardware
+> interface is simply not there. The only sign is a warning in the build output,
+> which colcon summarises as `1 package had stderr output`.
+>
+> That is deliberate: `orcp-cpp` is not a ROS package and is not on rosdep, so
+> `git clone && colcon build` cannot satisfy it unaided, and a hard failure
+> would break the build for people who only want the Python node. In CI, or any
+> time a silent skip would hide a real break, turn it back into an error:
+>
+> ```bash
+> colcon build --cmake-args -DORCP_REQUIRE_CPP=ON
+> ```
 
 > [!IMPORTANT]
 > Built against the **`hardware_interface` 4.x** API, where the framework creates
@@ -266,46 +277,101 @@ source install/setup.bash
 > deprecated there and is not used here. On an older Jazzy sync with
 > `hardware_interface` 3.x this package will not compile.
 
-## Running against the simulator
+## Demos
 
-> [!IMPORTANT]
-> **The simulator's geometry is not this package's defaults, so it needs
-> overrides.** The defaults here describe real MC1 hardware
-> (`wheel_radius=0.05`, `wheel_separation=0.17655`). The simulator's `base`
-> profile reports `0.049` and `0.175`, and its `mc1` profile `0.05` and
-> `0.175`. The plugin checks both against the device and refuses to configure
-> on a mismatch — which is the point of the check, but it means a bare
-> `orcp-sim --link /tmp/orcp` with a bare launch brings up **nothing**:
-> `GEOMETRY MISMATCH ... kin.wheel_radius=0.049 — 2.04% out`, then
-> `Failed to 'configure' hardware 'orcp'`, with no controller reaching active.
-> Use the `mc1` profile and override the separation, as below. Measured in the
-> container on 2026-12-16; the earlier instructions here did not work.
+Three, none of which need a robot. All of them assume you are in the container
+with the workspace built and `install/setup.bash` sourced — see
+[Building](#building).
+
+| Demo | Command | What it shows |
+|---|---|---|
+| [**Self-running square**](#self-running-square) | `ros2 launch orcp_ros2_control demo_sim.launch.py demo:=square` | The whole chain, end to end, ending in a closure error in millimetres. Start here. |
+| [**Teleop**](#teleop) | `ros2 launch orcp_ros2_control demo_sim.launch.py` | The same stack left idle so you can drive it yourself and watch it in Foxglove. |
+| [**Controller switching**](#driving-one-wheel-at-a-time) | `ros2 control switch_controllers …` | Handing the wheels between `diff_drive_controller` and per-wheel velocity control at runtime — the thing the rclpy node structurally cannot do. |
+
+Each runs against `orcp-sim`. To point any of them at real hardware, see
+[Real hardware](#real-hardware) — the launch file is the same, with `port:=`
+changed and the geometry overrides dropped.
+
+### Self-running square
 
 ```bash
-# terminal 1 — the reference simulator.
-# --profile mc1 so kin.wheel_radius is 0.05, matching this package's default.
-orcp-sim --profile mc1 --link /tmp/orcp
+ros2 launch orcp_ros2_control demo_sim.launch.py demo:=square
+```
 
-# terminal 2 — a controllers file matching the simulator's track width.
-# ⚠️ Overriding the LAUNCH argument alone satisfies the plugin's check and
-# still leaves diff_drive_controller scaling odometry by 0.17655, because the
-# controller takes its geometry from this file and not from the launch.
-sed 's/wheel_separation: .*/wheel_separation: 0.175/' \
-    "$(ros2 pkg prefix orcp_ros2_control)/share/orcp_ros2_control/config/controllers.yaml" \
-    > /tmp/sim_controllers.yaml
+That starts the reference simulator, waits for its PTY to appear, brings up the
+stack against it, starts `foxglove_bridge` on `ws://localhost:8765`, and drives
+a closed 1 m square — then prints how far from the start the robot believes it
+ended up:
 
-# terminal 2 — the stack
-ros2 launch orcp_ros2_control ros2_control_bringup.launch.py \
-    port:=/tmp/orcp wheel_separation:=0.175 controllers:=/tmp/sim_controllers.yaml
+```
+================================================================
+  drive_square — 1 lap(s), 1.000 m nominal side
+================================================================
+  start      x=+0.0000  y=+0.0000  yaw=  +0.000 deg
+  finish     x=+0.0006  y=+0.0034  yaw=  -0.160 deg
 
-# terminal 3 — drive it
+  sides      0.9982, 0.9982, 0.9980, 0.9985  m
+  turns      +89.87, +90.01, +90.05, +90.01  deg
+  perimeter  3.9929 m travelled
+
+  CLOSURE    3.5 mm from the start point
+             0.087% of distance travelled
+  HEADING    -0.16 deg from the start heading
+================================================================
+```
+
+(Measured against `orcp-sim --profile mc1` in the container on 2026-12-24.
+The simulator is noiseless, so this number is the *profile's* own residual and
+a floor on what the demo can resolve — on hardware it will be larger, and the
+difference is the real odometry error.)
+
+> [!IMPORTANT]
+> **The closure error is the robot's own estimate closing on itself.** A small
+> number says the odometry is *self-consistent* — the same counts integrated
+> twice agree. It does **not** say the robot is where it claims. On hardware,
+> run the same demo and measure the real gap with a tape: the difference
+> between the two numbers is the part that matters, and it is the only way to
+> catch a wheel radius that is wrong in the same direction on both wheels.
+
+`drive_square` takes the profile as parameters, so the same demo doubles as a
+calibration run — a longer side exercises the straights, more laps accumulate
+the turns:
+
+```bash
+ros2 run orcp_ros2_control drive_square --ros-args \
+    -p side:=2.0 -p laps:=3 -p speed:=0.15
+```
+
+It can also drive the **rclpy node** for a side-by-side comparison, whose topics
+and message type both differ. ⚠️ That node never issues `ENABLE` — it leaves
+arming to the operator, and the `NORMAL` preset starts disarmed, so without the
+service call the robot sits still and every leg times out:
+
+```bash
+ros2 service call /orcp_driver/enable std_srvs/srv/SetBool "{data: true}"
+ros2 run orcp_ros2_control drive_square --ros-args \
+    -p cmd_topic:=/cmd_vel -p odom_topic:=/odom -p use_stamped:=false
+```
+
+### Teleop
+
+Drop `demo:=square` to leave the stack idle and drive it yourself:
+
+```bash
+# terminal 1
+ros2 launch orcp_ros2_control demo_sim.launch.py
+
+# terminal 2
 ros2 run teleop_twist_keyboard teleop_twist_keyboard \
     --ros-args -r /cmd_vel:=/diff_drive_controller/cmd_vel
 ```
 
-That brings up both controllers with no geometry mismatch. For the `base`
-profile instead, add `wheel_radius:=0.049` and set the same value in the
-controllers file.
+The launch starts `foxglove_bridge`, so point a Foxglove client at
+`ws://localhost:8765` to watch the robot move. ⚠️ The wheels turn in the 3D view
+with *this* stack and do not with the rclpy node's visualisation URDF, which
+declares both wheel joints `fixed` — see
+[The URDF is not the visualisation URDF](#the-urdf-is-not-the-visualisation-urdf).
 
 Check what came up:
 
@@ -314,6 +380,102 @@ ros2 control list_hardware_interfaces
 ros2 control list_controllers
 ros2 topic echo /diff_drive_controller/odom
 ```
+
+With the stack healthy, `list_hardware_interfaces` is where the point of this
+package is visible — **two** `velocity` command interfaces, and **four** state
+interfaces because position comes from `el`/`er`:
+
+```
+command interfaces
+	left_wheel_joint/velocity [available] [claimed]
+	right_wheel_joint/velocity [available] [claimed]
+state interfaces
+	left_wheel_joint/position
+	left_wheel_joint/velocity
+	right_wheel_joint/position
+	right_wheel_joint/velocity
+```
+
+If the two `position` rows are missing, the device is not streaming `el`/`er`
+and `diff_drive_controller` will have refused to start — see
+[No encoders?](#no-encoders).
+
+### Driving one wheel at a time
+
+`diff_drive_controller` is not the only thing that can claim these interfaces.
+`config/controllers.yaml` also declares a `wheel_velocity_controller`
+(`velocity_controllers/JointGroupVelocityController`), loaded but inactive,
+which passes rad/s straight through to the two wheels with no kinematics in the
+way. It is the quickest way to check a single wheel's direction and scale:
+
+```bash
+# load and configure it without activating
+ros2 run controller_manager spawner wheel_velocity_controller --inactive
+
+# hand the interfaces over
+ros2 control switch_controllers \
+    --deactivate diff_drive_controller \
+    --activate wheel_velocity_controller
+
+# left wheel only, 2 rad/s
+ros2 topic pub -r 20 /wheel_velocity_controller/commands \
+    std_msgs/msg/Float64MultiArray "{data: [2.0, 0.0]}"
+
+# and back
+ros2 control switch_controllers \
+    --deactivate wheel_velocity_controller \
+    --activate diff_drive_controller
+```
+
+> [!NOTE]
+> Both controllers claim the **same** two velocity command interfaces, so
+> `ros2_control` refuses to have both active at once. Try to activate the second
+> without deactivating the first and the switch is rejected:
+>
+> ```
+> Unable to activate controller 'wheel_velocity_controller' since the command
+> interface 'left_wheel_joint/velocity' is currently claimed by another controller.
+> ```
+>
+> That refusal is the framework doing the job the Python node has no way to do.
+> Two writers on one port is the failure mode the warning at the top of this
+> README is about; here the framework makes it unrepresentable rather than
+> merely discouraged.
+
+### Doing it by hand
+
+The demo launch exists because this used to take three terminals and a
+hand-written controllers file. The long way still works and is worth knowing,
+because it is what a *real* robot's bring-up looks like:
+
+```bash
+# terminal 1 — the reference simulator.
+# --profile mc1 so kin.wheel_radius is 0.05, matching this package's default.
+orcp-sim --profile mc1 --link /tmp/orcp
+
+# terminal 2 — the stack, with BOTH halves of the geometry override
+ros2 launch orcp_ros2_control ros2_control_bringup.launch.py \
+    port:=/tmp/orcp wheel_separation:=0.175 \
+    controllers:=$(ros2 pkg prefix orcp_ros2_control)/share/orcp_ros2_control/config/sim_controllers.yaml
+```
+
+> [!IMPORTANT]
+> **The simulator's geometry is not this package's defaults, so it needs
+> overrides in two places.** The defaults here describe real MC1 hardware
+> (`wheel_radius=0.05`, `wheel_separation=0.17655`). The simulator's `base`
+> profile reports `0.049` and `0.175`, and its `mc1` profile `0.05` and
+> `0.175`. The plugin checks both against the device and refuses to configure
+> on a mismatch — which is the point of the check, but it means a bare
+> `orcp-sim --link /tmp/orcp` with a bare launch brings up **nothing**:
+> `GEOMETRY MISMATCH ... kin.wheel_radius=0.049 — 2.04% out`, then
+> `Failed to 'configure' hardware 'orcp'`, with no controller reaching active.
+>
+> ⚠️ **And the launch argument is only half of it.** The plugin's check reads
+> the URDF, but `diff_drive_controller` computes odometry from the *controllers
+> file*. Override only the launch argument and the check passes while yaw stays
+> scaled by `0.17655` — wrong by 0.9%, with nothing in any log to say so.
+> `config/sim_controllers.yaml` is the matching half, which is why
+> `demo_sim.launch.py` passes both.
 
 ## Real hardware
 

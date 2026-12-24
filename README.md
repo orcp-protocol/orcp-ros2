@@ -31,6 +31,22 @@ teaching material depend on. For `diff_drive_controller`, Nav2, or anything else
 in the standard control stack, see
 [`src/orcp_ros2_control`](src/orcp_ros2_control/README.md).
 
+**To see the `ros2_control` stack work with no hardware and no setup**, build
+the image and run one command:
+
+```bash
+docker build -t orcp-ros2:jazzy .
+docker run --rm -it -v "$PWD":/work/orcp-ros2 orcp-ros2:jazzy bash -lc '
+    colcon build && source install/setup.bash &&
+    ros2 launch orcp_ros2_control demo_sim.launch.py demo:=square'
+```
+
+That starts the reference simulator, brings the stack up against it, drives a
+closed 1 m square and prints how far from the start the robot thinks it ended
+up. There are [three demos](src/orcp_ros2_control/README.md#demos), none of
+which need a robot: the self-running square, keyboard teleop, and handing the
+wheels between controllers at runtime.
+
 ## What the node does
 
 `orcp_driver`:
